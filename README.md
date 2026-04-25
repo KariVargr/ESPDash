@@ -1,6 +1,6 @@
-# ESPDASH — Toyota 90 Pickup CAN Dash Controller
+# ESPDASH — CAN Dash Controller
 
-ESP32 DevKit V1 bridging a VW/Audi EDC15P+ ECU to a 1990 Toyota Pickup
+ESP32 DevKit V1 bridging a VW/Audi EDC15P+ ECU to a Analog DashClusters (1990 Toyota Pickup)
 instrument cluster. Receives engine data over CAN, drives original air-core
 gauges and indicator lights, and transmits speed/temperature back to the ECU
 as a Kombi (instrument cluster) replacement.
