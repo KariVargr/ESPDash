@@ -1,0 +1,499 @@
+#include "task_cli.h"
+#include "../config.h"
+#include "../shared_data.h"
+#include "../nvs_config.h"
+#include "../task_wdt.h"
+#include "task_display.h"
+#include <Arduino.h>
+#include "esp_system.h"
+#include <Preferences.h>
+
+// ============================================================
+//  task_cli.cpp — Serial command interface
+//
+//  Connect via: pio device monitor  (115200 baud)
+//
+//  Commands:
+//    help              — list all commands
+//    show              — live snapshot of all sensor values
+//    cal               — list all calibration values
+//    cal <field> <val> — set a calibration field and save to NVS
+//    reset             — restore factory defaults
+//    crash             — reprint last crash log from NVS
+//    tasks             — FreeRTOS task health (stack, state, core)
+//
+//  CLI intentionally does NOT subscribe to the watchdog.
+//  It runs at idle priority — never blocks any other task.
+// ============================================================
+
+// ── Input buffer ─────────────────────────────────────────────
+#define CLI_BUF_LEN  80
+static char    buf[CLI_BUF_LEN];
+static uint8_t bufPos = 0;
+
+// ── Helpers ──────────────────────────────────────────────────
+static void cliPrint(const char* s)  { Serial.print(s); }
+static void cliPrintln(const char* s){ Serial.println(s); }
+
+static void prompt() { Serial.print("\r\n> "); }
+
+// ── Command handlers ─────────────────────────────────────────
+
+// ── Display name helpers ──────────────────────────────────────
+static const char* sensorName(uint8_t id) {
+    switch (id) {
+    case SENS_EGT:    return "EGT";
+    case SENS_OILT:   return "OILT";
+    case SENS_BOOST:  return "BST";
+    case SENS_IAT:    return "IAT";
+    case SENS_RPM:    return "RPM";
+    case SENS_TORQUE: return "TRQ";
+    case SENS_OILLVL: return "OIL%";
+    case SENS_OILPRS: return "OILP";
+    default:          return "?";
+    }
+}
+static const char* layoutName(uint8_t m) {
+    switch (m) {
+    case LAYOUT_DOUBLE: return "DOUBLE";
+    case LAYOUT_SINGLE: return "SINGLE";
+    case LAYOUT_WIDE:   return "WIDE";
+    case LAYOUT_TRIPLE: return "TRIPLE";
+    default:            return "?";
+    }
+}
+
+static void cmdHelp() {
+    cliPrintln("");
+    cliPrintln("┌─────────────────────────────────────────────────┐");
+    cliPrintln("│  ESPDASH CLI — commands                         │");
+    cliPrintln("├──────────────────┬──────────────────────────────┤");
+    cliPrintln("│  help            │ this list                    │");
+    cliPrintln("│  show            │ live sensor snapshot         │");
+    cliPrintln("│  cal             │ list thresholds              │");
+    cliPrintln("│  cal <f> <v>     │ set threshold, save to NVS   │");
+    cliPrintln("│  disp            │ list display layout config   │");
+    cliPrintln("│  disp <f> <v>    │ set layout field, save       │");
+    cliPrintln("│  feat            │ list feature flags           │");
+    cliPrintln("│  feat <f> <0|1>  │ set flag, save, reboot       │");
+    cliPrintln("│  reset           │ restore factory defaults     │");
+    cliPrintln("│  crash           │ print last crash log         │");
+    cliPrintln("│  tasks           │ FreeRTOS task health         │");
+    cliPrintln("│  reboot          │ restart ESP32                │");
+    cliPrintln("└──────────────────┴──────────────────────────────┘");
+}
+
+static void cmdShow() {
+    DashData d = {};
+    xQueuePeek(dashDataQueue, &d, pdMS_TO_TICKS(100));
+
+    cliPrintln("");
+    cliPrintln("── CAN RX ──────────────────────────────");
+    Serial.printf("  RPM          : %u\n",    d.rpm);
+    Serial.printf("  Coolant      : %u °C\n", d.coolant_temp_c);
+    Serial.printf("  IAT          : %u °C\n", d.iat_c);
+    Serial.printf("  MAP          : %u kPa\n",d.map_kpa);
+    // Convert MAP kPa to boost PSI gauge pressure
+    float boostPSI = ((float)d.map_kpa - 101.325f) * 0.145038f;
+    if (boostPSI < 0) boostPSI = 0;
+    Serial.printf("  Boost        : %.1f PSI\n", boostPSI);
+    Serial.printf("  MIL          : %s\n",    d.mil_on    ? "ON"  : "off");
+    Serial.printf("  Cruise       : %s\n",    d.cruise_on ? "ON"  : "off");
+
+    Serial.printf("  Torque actual : %.0f Nm  (%u%%)\n",
+                  d.torque_actual_nm,
+                  (uint32_t)d.torque_actual * 100 / 255);
+    Serial.printf("  Torque demand : %u%%\n",
+                  (uint32_t)d.torque_demand * 100 / 255);
+    Serial.printf("  Max torque    : %u Nm  (from Motor5 MUX)\n",
+                  d.torque_max_nm);
+    cliPrintln("── Sensors ─────────────────────────────");
+    Serial.printf("  Oil pressure : %.1f PSI\n", d.oil_pressure_psi);
+    Serial.printf("  EGT          : %.1f °C\n",  d.egt_celsius < 0 ?
+                                                 0.0f : d.egt_celsius);
+    if (d.egt_celsius < 0)
+        Serial.printf("  EGT          : --- (no thermocouple)\n");
+    Serial.printf("  Speed (VSS)  : %u km/h\n", d.vss_kmh);
+    if (d.oil_temp_c == 0)
+        Serial.printf("  Oil temp     : ---  (signal lost)\n");
+    else
+        Serial.printf("  Oil temp     : %d °C  (Oil sensor)\n",
+                      (int)d.oil_temp_c - 40);
+    Serial.printf("  Oil level    : %u %%  (Oil sensor)\n", d.oil_level);
+
+    cliPrintln("── Status ──────────────────────────────");
+    Serial.printf("  CAN errors   : 0x%02X%s\n", d.can_error_flags,
+                  d.can_error_flags ? " ← fault" : "");
+    Serial.printf("  Uptime       : %02uh %02um %02us\n",
+                  d.timestamp_ms / 3600000,
+                  (d.timestamp_ms % 3600000) / 60000,
+                  (d.timestamp_ms % 60000)   / 1000);
+    Serial.printf("  Free heap    : %u bytes\n", esp_get_free_heap_size());
+}
+
+static void cmdCal() {
+    CalConfig c = nvsSnapshot();
+    cliPrintln("");
+    cliPrintln("── Gauge calibration ───────────────────────────────");
+    Serial.printf("  coolant_min_c        = %d\n",   c.coolant_min_c);
+    Serial.printf("  coolant_max_c        = %d\n",   c.coolant_max_c);
+    Serial.printf("  oil_psi_max          = %.1f\n", c.oil_psi_max);
+    Serial.printf("  tach_ppr             = %u\n",   c.tach_ppr);
+    Serial.printf("  oil_lt_temp_min_c    = %d\n",   c.oil_lt_temp_min_c);
+    Serial.printf("  oil_lt_temp_max_c    = %d\n",   c.oil_lt_temp_max_c);
+    cliPrintln("── OLED alert thresholds ───────────────────────────");
+    Serial.printf("  egt_warn             = %u °C\n",   c.egt_warn);
+    Serial.printf("  egt_danger           = %u °C\n",   c.egt_danger);
+    Serial.printf("  oilt_warn            = %u °C\n",   c.oilt_warn);
+    Serial.printf("  oilt_danger          = %u °C\n",   c.oilt_danger);
+    Serial.printf("  boost_warn_psi       = %u PSI\n",  c.boost_warn_psi);
+    Serial.printf("  boost_danger_psi     = %u PSI\n",  c.boost_danger_psi);
+    Serial.printf("  iat_warn             = %u °C\n",   c.iat_warn);
+    Serial.printf("  iat_danger           = %u °C\n",   c.iat_danger);
+    Serial.printf("  rpm_warn             = %u RPM\n",  c.rpm_warn);
+    Serial.printf("  rpm_danger           = %u RPM\n",  c.rpm_danger);
+    Serial.printf("  trq_warn_nm          = %u Nm\n",   c.trq_warn_nm);
+    Serial.printf("  trq_danger_nm        = %u Nm\n",   c.trq_danger_nm);
+    Serial.printf("  oillvl_warn          = %u %%  (warn when <)\n",  c.oillvl_warn);
+    Serial.printf("  oillvl_danger        = %u %%  (danger when <)\n",c.oillvl_danger);
+    Serial.printf("  oilprs_warn_psi      = %.1f PSI  (warn when <)\n",   c.oilprs_warn_psi);
+    Serial.printf("  oilprs_danger_psi    = %.1f PSI  (danger when <)\n", c.oilprs_danger_psi);
+    cliPrintln("── Light thresholds ────────────────────────────────");
+    Serial.printf("  oil_pressure_low_psi = %.1f PSI\n", c.oil_pressure_low_psi);
+    Serial.printf("  coolant_high_c       = %u °C\n",    c.coolant_high_c);
+    cliPrintln("");
+    cliPrintln("Usage:  cal <field> <value>   e.g.  cal egt_warn 720");
+}
+
+// Parse and apply a single "cal field value" command
+static void cmdCalSet(const char* field, const char* valStr) {
+    float fval = atof(valStr);
+    int   ival = atoi(valStr);
+
+    // Take mutex, modify, release, then save
+    if (xSemaphoreTake(calMutex, pdMS_TO_TICKS(200)) != pdTRUE) {
+        cliPrintln("  ERROR: mutex timeout");
+        return;
+    }
+
+    bool found = true;
+
+    // Gauge calibration
+    if      (strcmp(field, "coolant_min_c")        == 0) calCfg.coolant_min_c        = (uint8_t)ival;
+    else if (strcmp(field, "coolant_max_c")        == 0) calCfg.coolant_max_c        = (uint8_t)ival;
+    else if (strcmp(field, "oil_psi_max")          == 0) calCfg.oil_psi_max          = fval;
+    else if (strcmp(field, "tach_ppr")             == 0) calCfg.tach_ppr             = (uint8_t)ival;
+    else if (strcmp(field, "oil_lt_temp_min_c")    == 0) calCfg.oil_lt_temp_min_c    = (int16_t)ival;
+    else if (strcmp(field, "oil_lt_temp_max_c")    == 0) calCfg.oil_lt_temp_max_c    = (int16_t)ival;
+    // OLED alert thresholds
+    else if (strcmp(field, "egt_warn")             == 0) calCfg.egt_warn             = (uint16_t)ival;
+    else if (strcmp(field, "egt_danger")           == 0) calCfg.egt_danger           = (uint16_t)ival;
+    else if (strcmp(field, "oilt_warn")            == 0) calCfg.oilt_warn            = (uint8_t)ival;
+    else if (strcmp(field, "oilt_danger")          == 0) calCfg.oilt_danger          = (uint8_t)ival;
+    else if (strcmp(field, "boost_warn_psi")       == 0) calCfg.boost_warn_psi       = (uint8_t)ival;
+    else if (strcmp(field, "boost_danger_psi")     == 0) calCfg.boost_danger_psi     = (uint8_t)ival;
+    else if (strcmp(field, "iat_warn")             == 0) calCfg.iat_warn             = (uint8_t)ival;
+    else if (strcmp(field, "iat_danger")           == 0) calCfg.iat_danger           = (uint8_t)ival;
+    else if (strcmp(field, "rpm_warn")             == 0) calCfg.rpm_warn             = (uint16_t)ival;
+    else if (strcmp(field, "rpm_danger")           == 0) calCfg.rpm_danger           = (uint16_t)ival;
+    else if (strcmp(field, "trq_warn_nm")          == 0) calCfg.trq_warn_nm          = (uint16_t)ival;
+    else if (strcmp(field, "trq_danger_nm")        == 0) calCfg.trq_danger_nm        = (uint16_t)ival;
+    else if (strcmp(field, "oillvl_warn")          == 0) calCfg.oillvl_warn          = (uint8_t)ival;
+    else if (strcmp(field, "oillvl_danger")        == 0) calCfg.oillvl_danger        = (uint8_t)ival;
+    else if (strcmp(field, "oilprs_warn_psi")      == 0) calCfg.oilprs_warn_psi      = fval;
+    else if (strcmp(field, "oilprs_danger_psi")    == 0) calCfg.oilprs_danger_psi    = fval;
+    // Light thresholds
+    else if (strcmp(field, "oil_pressure_low_psi") == 0) calCfg.oil_pressure_low_psi = fval;
+    else if (strcmp(field, "coolant_high_c")       == 0) calCfg.coolant_high_c       = (uint8_t)ival;
+    else { found = false; }
+
+    xSemaphoreGive(calMutex);
+
+    if (!found) {
+        Serial.printf("  ERROR: unknown field '%s' — type 'cal' to list\n", field);
+        return;
+    }
+
+    nvsSave();
+    Serial.printf("  OK: %s = %s (saved)\n", field, valStr);
+}
+
+static void cmdReset() {
+    nvsReset();
+    cliPrintln("  Factory defaults restored and saved.");
+}
+
+static void cmdCrash() {
+    // Re-read crash namespace — nvsLoad clears it on boot so we read directly
+    Preferences p;
+    p.begin("crash", true);
+    bool valid = p.getBool("valid", false);
+    if (!valid) {
+        p.end();
+        cliPrintln("  No crash log stored.");
+        return;
+    }
+
+    CrashLog log = {};   // uses canonical struct from nvs_config.h
+    p.getBytes("log", &log, sizeof(CrashLog));
+    p.end();
+
+    const char* reasons[] = {
+        "Unknown","PowerOn","ExtPin","SW_reset",
+        "Panic/WDT","Int_WDT","Task_WDT","Deepsleep","Brownout","SDIO"
+    };
+    uint8_t ri = log.reset_reason < 10 ? log.reset_reason : 0;
+
+    cliPrintln("");
+    cliPrintln("╔══════════════════════════════════════╗");
+    cliPrintln("║         CRASH LOG — LAST REBOOT       ║");
+    cliPrintln("╠══════════════════════════════════════╣");
+    Serial.printf("║  Reset reason : %-21s║\n", reasons[ri]);
+    Serial.printf("║  Hung task    : %-21s║\n", log.task_name);
+    Serial.printf("║  Uptime       : %02uh %02um %02us              ║\n",
+                  log.uptime_s/3600, (log.uptime_s%3600)/60, log.uptime_s%60);
+    Serial.printf("║  Free heap    : %-6u bytes            ║\n", log.free_heap);
+    cliPrintln("╚══════════════════════════════════════╝");
+}
+
+static void cmdFeat() {
+    CalConfig cfg = nvsSnapshot();
+    cliPrintln("");
+    cliPrintln("── Feature flags (reboot required after change) ────");
+
+    auto yn = [](bool v) { return v ? "ON " : "off"; };
+    Serial.printf("  feat_vss             = %s  VSS speed capture (PCNT GPIO 35)\n",         yn(cfg.feat_vss));
+    Serial.printf("  feat_oil_lt          = %s  Oil Level/Temp sensor (GPIO 36)\n",           yn(cfg.feat_oil_lt));
+    Serial.printf("  feat_egt             = %s  EGT thermocouple MAX6675 (SPI)\n",           yn(cfg.feat_egt));
+    Serial.printf("  feat_oil_pressure    = %s  Oil pressure ADC (GPIO 34)\n",               yn(cfg.feat_oil_pressure));
+    Serial.printf("  feat_cantx_kombi1    = %s  Kombi1 0x320 speed TX (needs feat_vss)\n",  yn(cfg.feat_cantx_kombi1));
+    Serial.printf("  feat_cantx_kombi2    = %s  Kombi2 0x420 temp TX\n",                     yn(cfg.feat_cantx_kombi2));
+    Serial.printf("  feat_ambient_temp    = %s  IAT as outside temp in Kombi2\n",            yn(cfg.feat_ambient_temp));
+    cliPrintln("── CAN RX frames (disable if frame absent on your ECU) ──");
+    Serial.printf("  feat_can_rpm         = %s  parse 0x280 Motor1  — RPM + load\n",         yn(cfg.feat_can_rpm));
+    Serial.printf("  feat_can_temps       = %s  parse 0x288 Motor2  — coolant + IAT\n",      yn(cfg.feat_can_temps));
+    Serial.printf("  feat_can_boost       = %s  parse 0x290         — MAP / boost kPa\n",    yn(cfg.feat_can_boost));
+    Serial.printf("  feat_can_mil         = %s  parse 0x540         — MIL + cruise\n",       yn(cfg.feat_can_mil));
+    Serial.printf("  feat_can_torque      = %s  parse 0x480/0x488   — engine torque\n",      yn(cfg.feat_can_torque));
+
+    cliPrintln("");
+    cliPrintln("Cascade rules:");
+    cliPrintln("  feat_vss=false              → feat_cantx_kombi1 forced off");
+    cliPrintln("  feat_oil_lt+feat_ambient=false → feat_cantx_kombi2 forced off");
+    cliPrintln("  all feat_can_* + both cantx = off → TWAI not started");
+    cliPrintln("");
+    cliPrintln("Usage:  feat <name> <1|0>   e.g.  feat feat_can_boost 0");
+    cliPrintln("        Then reboot:               reboot");
+}
+
+static void cmdFeatSet(const char* field, const char* valStr) {
+    bool val = (atoi(valStr) != 0);
+
+    if (xSemaphoreTake(calMutex, pdMS_TO_TICKS(200)) != pdTRUE) {
+        cliPrintln("  ERROR: mutex timeout");
+        return;
+    }
+
+    bool found = true;
+    if      (strcmp(field, "feat_vss")          == 0) calCfg.feat_vss          = val;
+    else if (strcmp(field, "feat_oil_lt")       == 0) calCfg.feat_oil_lt       = val;
+    else if (strcmp(field, "feat_egt")          == 0) calCfg.feat_egt          = val;
+    else if (strcmp(field, "feat_oil_pressure") == 0) calCfg.feat_oil_pressure = val;
+    else if (strcmp(field, "feat_cantx_kombi1") == 0) calCfg.feat_cantx_kombi1 = val;
+    else if (strcmp(field, "feat_cantx_kombi2") == 0) calCfg.feat_cantx_kombi2 = val;
+    else if (strcmp(field, "feat_ambient_temp") == 0) calCfg.feat_ambient_temp = val;
+    else if (strcmp(field, "feat_can_rpm")      == 0) calCfg.feat_can_rpm      = val;
+    else if (strcmp(field, "feat_can_temps")    == 0) calCfg.feat_can_temps    = val;
+    else if (strcmp(field, "feat_can_boost")    == 0) calCfg.feat_can_boost    = val;
+    else if (strcmp(field, "feat_can_mil")      == 0) calCfg.feat_can_mil      = val;
+    else if (strcmp(field, "feat_can_torque")   == 0) calCfg.feat_can_torque   = val;
+    else { found = false; }
+
+    xSemaphoreGive(calMutex);
+
+    if (!found) {
+        Serial.printf("  ERROR: unknown flag '%s' — type 'feat' to list\n", field);
+        return;
+    }
+
+    nvsSave();
+    Serial.printf("  OK: %s = %s (saved — reboot to apply)\n",
+                  field, val ? "ON" : "off");
+    cliPrintln("  Type 'reboot' to restart now, or power cycle.");
+}
+
+static void cmdDisp() {
+    CalConfig c = nvsSnapshot();
+    cliPrintln("");
+    cliPrintln("── OLED 1 — GPIO 21/22 ─────────────────────────────");
+    Serial.printf("  s1_layout      = %u  (%s)\n",  c.s1_layout, layoutName(c.s1_layout));
+    Serial.printf("  s1a            = %u  (%s)  primary\n",   c.s1a, sensorName(c.s1a));
+    Serial.printf("  s1b            = %u  (%s)  secondary\n", c.s1b, sensorName(c.s1b));
+    Serial.printf("  s1c            = %u  (%s)  tertiary (TRIPLE panel C / WIDE alt)\n", c.s1c, sensorName(c.s1c));
+    Serial.printf("  s1_wide_right  = %u  (WIDE: big panel on %s)\n",
+                  (unsigned)c.s1_wide_right, c.s1_wide_right ? "RIGHT" : "LEFT");
+    cliPrintln("── OLED 2 — GPIO 26/27 ─────────────────────────────");
+    Serial.printf("  s2_layout      = %u  (%s)\n",  c.s2_layout, layoutName(c.s2_layout));
+    Serial.printf("  s2a            = %u  (%s)  primary\n",   c.s2a, sensorName(c.s2a));
+    Serial.printf("  s2b            = %u  (%s)  secondary\n", c.s2b, sensorName(c.s2b));
+    Serial.printf("  s2c            = %u  (%s)  tertiary\n",  c.s2c, sensorName(c.s2c));
+    Serial.printf("  s2_wide_right  = %u  (WIDE: big panel on %s)\n",
+                  (unsigned)c.s2_wide_right, c.s2_wide_right ? "RIGHT" : "LEFT");
+    cliPrintln("── Display options ─────────────────────────────────");
+    Serial.printf("  show_bar       = %u  (threshold bar %s)\n",
+                  (unsigned)c.show_bar,    c.show_bar    ? "ON"  : "off");
+    Serial.printf("  boost_bar      = %u  (boost in %s)\n",
+                  (unsigned)c.boost_bar,   c.boost_bar   ? "bar" : "PSI");
+    Serial.printf("  oilprs_psi     = %u  (oil pressure in %s)\n",
+                  (unsigned)c.oilprs_psi,  c.oilprs_psi  ? "PSI" : "bar");
+    cliPrintln("── Sensor IDs ──────────────────────────────────────");
+    cliPrintln("  0=EGT  1=OILT  2=BST  3=IAT  4=RPM  5=TRQ  6=OIL%  7=OILP");
+    cliPrintln("── Layout modes ────────────────────────────────────");
+    cliPrintln("  0=DOUBLE  1=SINGLE  2=WIDE  3=TRIPLE");
+    cliPrintln("");
+    cliPrintln("Changes take effect immediately — no reboot needed.");
+    cliPrintln("Usage:  disp <field> <value>   e.g.  disp s1_layout 2");
+}
+
+static void cmdDispSet(const char* field, const char* valStr) {
+    int   ival = atoi(valStr);
+    bool  bval = (ival != 0);
+
+    // Validate sensor ID fields
+    auto isSensor = [](int v) { return v >= 0 && v < SENS_COUNT; };
+    auto isLayout = [](int v) { return v >= 0 && v <= LAYOUT_TRIPLE; };
+
+    if (xSemaphoreTake(calMutex, pdMS_TO_TICKS(200)) != pdTRUE) {
+        cliPrintln("  ERROR: mutex timeout");
+        return;
+    }
+
+    bool found = true;
+    bool badVal = false;
+
+    if      (strcmp(field, "s1_layout")     == 0) { if (isLayout(ival)) calCfg.s1_layout = (uint8_t)ival; else badVal = true; }
+    else if (strcmp(field, "s2_layout")     == 0) { if (isLayout(ival)) calCfg.s2_layout = (uint8_t)ival; else badVal = true; }
+    else if (strcmp(field, "s1a")           == 0) { if (isSensor(ival)) calCfg.s1a       = (uint8_t)ival; else badVal = true; }
+    else if (strcmp(field, "s1b")           == 0) { if (isSensor(ival)) calCfg.s1b       = (uint8_t)ival; else badVal = true; }
+    else if (strcmp(field, "s1c")           == 0) { if (isSensor(ival)) calCfg.s1c       = (uint8_t)ival; else badVal = true; }
+    else if (strcmp(field, "s2a")           == 0) { if (isSensor(ival)) calCfg.s2a       = (uint8_t)ival; else badVal = true; }
+    else if (strcmp(field, "s2b")           == 0) { if (isSensor(ival)) calCfg.s2b       = (uint8_t)ival; else badVal = true; }
+    else if (strcmp(field, "s2c")           == 0) { if (isSensor(ival)) calCfg.s2c       = (uint8_t)ival; else badVal = true; }
+    else if (strcmp(field, "s1_wide_right") == 0) calCfg.s1_wide_right = bval;
+    else if (strcmp(field, "s2_wide_right") == 0) calCfg.s2_wide_right = bval;
+    else if (strcmp(field, "show_bar")      == 0) calCfg.show_bar      = bval;
+    else if (strcmp(field, "boost_bar")     == 0) calCfg.boost_bar     = bval;
+    else if (strcmp(field, "oilprs_psi")    == 0) calCfg.oilprs_psi    = bval;
+    else { found = false; }
+
+    xSemaphoreGive(calMutex);
+
+    if (!found) {
+        Serial.printf("  ERROR: unknown field '%s' — type 'disp' to list\n", field);
+        return;
+    }
+    if (badVal) {
+        if (strcmp(field+1, "1_layout") == 0 || strcmp(field+1, "2_layout") == 0)
+            cliPrintln("  ERROR: layout must be 0-3  (0=DOUBLE 1=SINGLE 2=WIDE 3=TRIPLE)");
+        else
+            Serial.printf("  ERROR: sensor ID must be 0-%d\n", SENS_COUNT - 1);
+        return;
+    }
+
+    nvsSave();
+    Serial.printf("  OK: %s = %s  (saved — live on next frame)\n", field, valStr);
+}
+
+static void cmdTasks() {
+    cliPrintln("");
+    cliPrintln("── FreeRTOS tasks ──────────────────────────────────");
+    Serial.printf("  %-16s %-6s %-6s\n", "Name", "Prio", "HWM");
+    Serial.printf("  %-16s %-6s %-6s\n", "────────────────","──────","──────");
+
+    // Iterate WDT-subscribed tasks (all tasks that called wdtSubscribe)
+    for (int i = 0; i < _wdtCount; i++) {
+        if (_wdtHandles[i] == nullptr) continue;
+        Serial.printf("  %-16s %-6u %-6u\n",
+                      pcTaskGetName(_wdtHandles[i]),
+                      (unsigned)uxTaskPriorityGet(_wdtHandles[i]),
+                      (unsigned)uxTaskGetStackHighWaterMark(_wdtHandles[i]));
+    }
+    Serial.printf("\n  Free heap: %u bytes\n", esp_get_free_heap_size());
+}
+
+// ── Command dispatcher ────────────────────────────────────────
+static void dispatch(char* line) {
+    // Tokenise — first word is command, rest are args
+    char* cmd  = strtok(line, " \t");
+    char* arg1 = strtok(nullptr, " \t");
+    char* arg2 = strtok(nullptr, " \t");
+
+    if (!cmd || cmd[0] == '\0') return;
+
+    if      (strcmp(cmd, "help")  == 0) cmdHelp();
+    else if (strcmp(cmd, "show")  == 0) cmdShow();
+    else if (strcmp(cmd, "cal")   == 0) {
+        if (arg1 && arg2) cmdCalSet(arg1, arg2);
+        else              cmdCal();
+    }
+    else if (strcmp(cmd, "reset") == 0) cmdReset();
+    else if (strcmp(cmd, "crash") == 0) cmdCrash();
+    else if (strcmp(cmd, "tasks") == 0) cmdTasks();
+    else if (strcmp(cmd, "disp")  == 0) {
+        if (arg1 && arg2) cmdDispSet(arg1, arg2);
+        else              cmdDisp();
+    }
+    else if (strcmp(cmd, "feat")  == 0) {
+        if (arg1 && arg2) cmdFeatSet(arg1, arg2);
+        else              cmdFeat();
+    }
+    else if (strcmp(cmd, "reboot") == 0) {
+        cliPrintln("  Rebooting...");
+        vTaskDelay(pdMS_TO_TICKS(200));
+        esp_restart();
+    }
+    else {
+        Serial.printf("  Unknown command '%s' — type 'help'\n", cmd);
+    }
+}
+
+// ── Task ─────────────────────────────────────────────────────
+void taskCLI(void* pvParameters) {
+    Serial.println("[CLI] Task started on core " +
+                   String(xPortGetCoreID()));
+    Serial.println("[CLI] Type 'help' for commands");
+    prompt();
+
+    for (;;) {
+        // Read available serial bytes into line buffer
+        while (Serial.available()) {
+            char c = (char)Serial.read();
+
+            if (c == '\r') continue;   // ignore CR in CRLF pairs
+
+            if (c == '\n') {
+                // Execute line
+                Serial.println();      // echo newline
+                buf[bufPos] = '\0';
+                if (bufPos > 0) dispatch(buf);
+                bufPos = 0;
+                prompt();
+
+            } else if (c == 127 || c == '\b') {
+                // Backspace
+                if (bufPos > 0) {
+                    bufPos--;
+                    Serial.print("\b \b");  // erase character on terminal
+                }
+
+            } else if (bufPos < CLI_BUF_LEN - 1) {
+                // Normal character — echo and store
+                Serial.print(c);
+                buf[bufPos++] = c;
+            }
+        }
+
+        // Yield — CLI runs at lowest priority, never starves other tasks
+        vTaskDelay(pdMS_TO_TICKS(20));
+    }
+}
