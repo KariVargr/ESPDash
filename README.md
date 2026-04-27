@@ -12,10 +12,10 @@ as a Kombi (instrument cluster) replacement.
 | Component | Part | GPIO |
 |---|---|---|
 | MCU | ESP32 DOIT DevKit V1 (30-pin) | — |
-| CAN transceiver | TJA1051 | TX=17, RX=4 |
+| CAN transceiver | TJA1051 | TX=17, RX=16 |
 | OLED 1 | 0.91" 128×32 SSD1306 I2C | SDA=21, SCL=22 |
 | OLED 2 | 0.91" 128×32 SSD1306 I2C | SDA=26, SCL=27 |
-| EGT sensor | MAX6675 + K-type thermocouple | SCK=18, MISO=19, CS=23 |
+| EGT sensor | MAX6675 + K-type thermocouple | SCK=18, MISO=19, CS=5 |
 | Oil pressure | 0–5V transducer | ADC1 GPIO 34 (via divider) |
 | VSS speed | 4PPM pulse sensor | PCNT GPIO 35 (via divider) |
 | Oil level/temp | 12V pulse sensor (Oil Level/Temp) | GPIO 36 (via divider + zener) |

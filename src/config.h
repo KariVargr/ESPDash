@@ -19,7 +19,7 @@
 //  TX moved from GPIO 5 (strapping) to GPIO 17 (safe output)
 // ------------------------------------------------------------
 #define PIN_CAN_TX          17
-#define PIN_CAN_RX          4
+#define PIN_CAN_RX          16
 #define CAN_BAUD_RATE       500000      // EDC15P+ runs at 500 kbps
 
 // ------------------------------------------------------------
@@ -160,14 +160,14 @@
 // ------------------------------------------------------------
 #define PIN_SPI_SCK         18
 #define PIN_SPI_MISO        19
-#define PIN_MAX6675_CS      23
+#define PIN_MAX6675_CS      5
 
 // ------------------------------------------------------------
 //  Outputs — Gauges
 // ------------------------------------------------------------
 #define PIN_TACH_PWM        25          // NPN base → 5V tach signal
-#define PIN_COOLANT_GAUGE   32          // Trigger switch drive module
-#define PIN_OIL_GAUGE       33          // Trigger switch drive module
+#define PIN_COOLANT_GAUGE   33          // Trigger switch drive module
+#define PIN_OIL_GAUGE       32          // Trigger switch drive module
 
 // LEDC channel for tach square wave
 #define TACH_LEDC_CHANNEL   0

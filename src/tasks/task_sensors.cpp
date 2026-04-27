@@ -1,6 +1,8 @@
 #include "task_sensors.h"
+#include "task_can.h"
 #include "../config.h"
 #include "../shared_data.h"
+#include "../sim_data.h"
 #include "driver/pcnt.h"
 #include "../task_wdt.h"
 #include <Arduino.h>
@@ -131,7 +133,7 @@ void taskSensors(void* pvParameters) {
     if (!cfg.feat_oil_pressure) Serial.println("[SENSORS] Oil pressure disabled (feat_oil_pressure=false)");
     wdtSubscribe();
 
-    DashData sensorData  = {};
+    DashData merged      = {};
     uint32_t lastSpeedMs = millis();
     uint32_t lastEGTMs   = millis();
 
@@ -139,19 +141,40 @@ void taskSensors(void* pvParameters) {
         uint32_t now = millis();
         cfg = nvsSnapshot();   // re-read each cycle so CLI changes take effect after reboot
 
+        if (g_sim_active) {
+            // Sim mode: inject g_sim_data straight to queue, skip all hardware.
+            DashData simCopy = {};
+            if (simMutex && xSemaphoreTake(simMutex, pdMS_TO_TICKS(5)) == pdTRUE) {
+                simCopy = g_sim_data;
+                xSemaphoreGive(simMutex);
+            }
+            simCopy.timestamp_ms = millis();
+            // All consumers use xQueuePeek (never drain). Drain stale items here
+            // so sim data reaches the front and consumers see it on next peek.
+            DashData discard;
+            while (xQueueReceive(dashDataQueue, &discard, 0) == pdTRUE) {}
+            xQueueSend(dashDataQueue, &simCopy, 0);
+            wdtFeed();
+            vTaskDelay(pdMS_TO_TICKS(50));
+            continue;
+        }
+
+        // Seed from latest CAN data (both tasks on core 0, no mutex needed)
+        merged = g_can_data;
+
         // ── Oil pressure ADC — every loop (50ms) ────────────
         if (cfg.feat_oil_pressure) {
-            sensorData.oil_pressure_psi = readOilPressurePSI();
+            merged.oil_pressure_psi = readOilPressurePSI();
         } else {
-            sensorData.oil_pressure_psi = 0.0f;
+            merged.oil_pressure_psi = 0.0f;
         }
 
         // ── EGT — every 200ms (MAX6675 conversion rate) ─────
         if (cfg.feat_egt && now - lastEGTMs >= 200) {
-            sensorData.egt_celsius = readMAX6675();
+            merged.egt_celsius = readMAX6675();
             lastEGTMs = now;
         } else if (!cfg.feat_egt) {
-            sensorData.egt_celsius = -1.0f;   // -1 = not fitted
+            merged.egt_celsius = -1.0f;   // -1 = not fitted
         }
 
         // ── VSS speed — every 500ms ──────────────────────────
@@ -160,22 +183,22 @@ void taskSensors(void* pvParameters) {
             int16_t count = 0;
             pcnt_get_counter_value(PCNT_UNIT_0, &count);
             pcnt_counter_clear(PCNT_UNIT_0);
-            sensorData.vss_kmh = calcSpeedKMH(count, elapsed);
+            merged.vss_kmh = calcSpeedKMH(count, elapsed);
             lastSpeedMs = now;
         } else if (!cfg.feat_vss) {
-            sensorData.vss_kmh = 0;
+            merged.vss_kmh = 0;
         }
 
         // ── Oil Level/Temp sensor — merge from task_pmm globals ──
-        sensorData.oil_temp_c = g_pmm_oil_temp_c;
-        sensorData.oil_level  = g_pmm_oil_level;
+        merged.oil_temp_c = g_pmm_oil_temp_c;
+        merged.oil_level  = g_pmm_oil_level;
 
-        sensorData.timestamp_ms = millis();
+        merged.timestamp_ms = millis();
 
-        // Push to queue — non-blocking, drop if full
-        // task_can pushes at 10ms and fills most fields;
-        // we only overwrite the sensor-specific fields here.
-        xQueueSend(dashDataQueue, &sensorData, 0);
+        // Drain stale items then push complete merged struct — keeps queue fresh every 50ms.
+        DashData discard;
+        while (xQueueReceive(dashDataQueue, &discard, 0) == pdTRUE) {}
+        xQueueSend(dashDataQueue, &merged, 0);
 
         wdtFeed();
         vTaskDelay(pdMS_TO_TICKS(50));

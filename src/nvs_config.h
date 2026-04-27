@@ -86,11 +86,18 @@ struct CalConfig {
     uint16_t trq_danger_nm;        // default 420 Nm
     float    oilprs_warn_psi;      // default 15.0 PSI (inverted — warn when LOW)
     float    oilprs_danger_psi;    // default 7.0 PSI
+
+    // Gauge duty endpoints — tune these against physical needle stops
+    // Range: 0–1023 (10-bit LEDC). Cold/zero peg = min, hot/max peg = max.
+    uint16_t coolant_duty_min;     // default 0
+    uint16_t coolant_duty_max;     // default 1023
+    uint16_t oil_duty_min;         // default 0
+    uint16_t oil_duty_max;         // default 1023
 };
 
 static const CalConfig CAL_DEFAULTS = {
-    .coolant_min_c        = 40,
-    .coolant_max_c        = 120,
+    .coolant_min_c        = 75,
+    .coolant_max_c        = 112,
     .oil_psi_max          = 100.0f,
     .tach_ppr             = 3,
     .oil_lt_temp_min_c    = -40,
@@ -109,10 +116,10 @@ static const CalConfig CAL_DEFAULTS = {
     .feat_vss            = true,
     .feat_oil_lt         = true,
     .feat_egt            = true,
-    .feat_oil_pressure   = true,
-    .feat_cantx_kombi1   = true,
-    .feat_cantx_kombi2   = true,
-    .feat_ambient_temp   = true,
+    .feat_oil_pressure   = false,
+    .feat_cantx_kombi1   = false,
+    .feat_cantx_kombi2   = false,
+    .feat_ambient_temp   = false,
 
     // CAN RX frame flags — all enabled by default; disable if frame absent on your ECU
     .feat_can_rpm        = true,
@@ -122,18 +129,18 @@ static const CalConfig CAL_DEFAULTS = {
     .feat_can_torque     = true,
 
     // OLED layout defaults — OLED1: WIDE(RPM|TRQ), OLED2: TRIPLE(BST|IAT|OILT)
-    .s1_layout           = 2,     // WIDE
-    .s2_layout           = 3,     // TRIPLE
-    .s1a                 = 4,     // RPM  (WIDE: big panel)
-    .s1b                 = 5,     // TRQ  (WIDE: small panel)
-    .s1c                 = 0,     // EGT  (unused in WIDE default)
-    .s2a                 = 2,     // BOOST
-    .s2b                 = 3,     // IAT
-    .s2c                 = 1,     // OIL T
+    .s1_layout           = 2,     
+    .s2_layout           = 2,     
+    .s1a                 = 0,     
+    .s1b                 = 5,     
+    .s1c                 = 0,     
+    .s2a                 = 1,     
+    .s2b                 = 4,     
+    .s2c                 = 6,
     .oillvl_warn         = 20,
     .oillvl_danger       = 10,
     .s1_wide_right       = false, // RPM (s1a) is big, on LEFT
-    .s2_wide_right       = false,
+    .s2_wide_right       = true,
     .show_bar            = true,
     .boost_bar           = false, // PSI
     .oilprs_psi          = false, // bar
@@ -142,7 +149,11 @@ static const CalConfig CAL_DEFAULTS = {
     .trq_warn_nm         = 380,
     .trq_danger_nm       = 420,
     .oilprs_warn_psi     = 15.0f,
-    .oilprs_danger_psi   = 7.0f
+    .oilprs_danger_psi   = 7.0f,
+    .coolant_duty_min    = 300,
+    .coolant_duty_max    = 700,
+    .oil_duty_min        = 300,
+    .oil_duty_max        = 650
 };
 
 extern CalConfig         calCfg;

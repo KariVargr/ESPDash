@@ -125,11 +125,11 @@ void taskCANTX(void* pvParameters) {
             sendKombi2(data.oil_temp_c, data.iat_c,
                        oilFault, outsideFault);
 
-            Serial.printf("[CANTX] K1 speed:%ukm/h  K2 oil:%u°C(%s) "
-                          "outside(IAT):%u°C(%s)\n",
-                          data.vss_kmh,
-                          data.oil_temp_c, oilFault    ? "FAULT" : "ok",
-                          data.iat_c,      outsideFault ? "FAULT" : "ok");
+            //Serial.printf("[CANTX] K1 speed:%ukm/h  K2 oil:%u°C(%s) "
+            //              "outside(IAT):%u°C(%s)\n",
+            //              data.vss_kmh,
+            //              data.oil_temp_c, oilFault    ? "FAULT" : "ok",
+            //              data.iat_c,      outsideFault ? "FAULT" : "ok");
 
             lastKombi2 = now;
         }

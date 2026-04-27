@@ -36,13 +36,16 @@
 static uint16_t coolantTempToDuty(uint8_t tempC) {
     CalConfig cfg = nvsSnapshot();
     tempC = constrain(tempC, cfg.coolant_min_c, cfg.coolant_max_c);
-    return (uint16_t)map(tempC, cfg.coolant_min_c, cfg.coolant_max_c, 0, 1023);
+    return (uint16_t)map(tempC,
+                         cfg.coolant_min_c,    cfg.coolant_max_c,
+                         cfg.coolant_duty_min, cfg.coolant_duty_max);
 }
 
 static uint16_t oilPressureToDuty(float psi) {
     CalConfig cfg = nvsSnapshot();
     psi = constrain(psi, 0.0f, cfg.oil_psi_max);
-    return (uint16_t)((psi / cfg.oil_psi_max) * 1023.0f);
+    float t = (cfg.oil_psi_max > 0.0f) ? (psi / cfg.oil_psi_max) : 0.0f;
+    return (uint16_t)(cfg.oil_duty_min + t * (cfg.oil_duty_max - cfg.oil_duty_min));
 }
 
 static uint32_t rpmToFreqHz(uint16_t rpm) {
@@ -110,10 +113,9 @@ void taskGauges(void* pvParameters) {
     initGaugePWM();
     wdtSubscribe();
 
-    DashData data         = {};
-    uint16_t coolantDuty  = 0;
-    uint16_t oilDuty      = 0;
-    uint16_t lastRPM      = 0;
+    DashData data        = {};
+    uint16_t coolantDuty = 0;
+    uint16_t oilDuty     = 0;
 
     for (;;) {
         // Pull latest data from queue — don't block long
@@ -131,11 +133,8 @@ void taskGauges(void* pvParameters) {
             ledcWrite(1, coolantDuty);
             ledcWrite(2, oilDuty);
 
-            // Tach — direct frequency change (square wave, no slew needed)
-            if (data.rpm != lastRPM) {
-                setTachRPM(data.rpm);
-                lastRPM = data.rpm;
-            }
+            // Tach — update every cycle so frequency tracks RPM changes immediately
+            setTachRPM(data.rpm);
         }
 
         wdtFeed();

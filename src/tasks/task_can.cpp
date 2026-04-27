@@ -1,6 +1,7 @@
 #include "task_can.h"
 #include "../config.h"
 #include "../shared_data.h"
+#include "../sim_data.h"
 #include "driver/twai.h"
 #include "../task_wdt.h"
 #include <Arduino.h>
@@ -26,7 +27,7 @@
 //    Battery   — not broadcast on a readable standard frame
 // ============================================================
 
-static DashData canData = {};
+DashData g_can_data = {};
 
 static uint8_t framesReceived = 0;
 #define FRAME_RPM     (1 << 0)
@@ -84,30 +85,30 @@ static void parseFrame(const twai_message_t& msg) {
         case CAN_ID_RPM_LOAD:
             if (!rxEnabled[0]) break;
             if (msg.data_length_code < (CAN_BYTE_RPM_LO + 1)) break;
-            canData.rpm = ((uint16_t)d[CAN_BYTE_RPM_HI] << 8 | d[CAN_BYTE_RPM_LO]) / 4;
+            g_can_data.rpm = ((uint16_t)d[CAN_BYTE_RPM_HI] << 8 | d[CAN_BYTE_RPM_LO]) / 4;
             framesReceived |= FRAME_RPM;
             break;
 
         case CAN_ID_TEMPS:
             if (!rxEnabled[1]) break;
             if (msg.data_length_code < (CAN_BYTE_IAT + 1)) break;
-            canData.coolant_temp_c = (uint8_t)vagTempDecode(d[CAN_BYTE_COOLANT]);
-            canData.iat_c          = (uint8_t)vagTempDecode(d[CAN_BYTE_IAT]);
+            g_can_data.coolant_temp_c = (uint8_t)vagTempDecode(d[CAN_BYTE_COOLANT]);
+            g_can_data.iat_c          = (uint8_t)vagTempDecode(d[CAN_BYTE_IAT]);
             framesReceived |= FRAME_TEMPS;
             break;
 
         case CAN_ID_BOOST:
             if (!rxEnabled[2]) break;
             if (msg.data_length_code < (CAN_BYTE_MAP + 1)) break;
-            canData.map_kpa = d[CAN_BYTE_MAP] * CAN_BOOST_MULTIPLIER;
+            g_can_data.map_kpa = d[CAN_BYTE_MAP] * CAN_BOOST_MULTIPLIER;
             framesReceived |= FRAME_BOOST;
             break;
 
         case CAN_ID_MIL_FLAGS:
             if (!rxEnabled[3]) break;
             if (msg.data_length_code < (CAN_BYTE_FLAGS + 1)) break;
-            canData.mil_on    = (d[CAN_BYTE_FLAGS] & CAN_BIT_MIL)   != 0;
-            canData.cruise_on = (d[CAN_BYTE_FLAGS] & CAN_BIT_CRUISE) != 0;
+            g_can_data.mil_on    = (d[CAN_BYTE_FLAGS] & CAN_BIT_MIL)   != 0;
+            g_can_data.cruise_on = (d[CAN_BYTE_FLAGS] & CAN_BIT_CRUISE) != 0;
             framesReceived |= FRAME_FLAGS;
             break;
 
@@ -120,17 +121,17 @@ static void parseFrame(const twai_message_t& msg) {
                     d[CAN_BYTE_MUX_INFO] != 0x00) {
                     engineMaxNm           = (uint16_t)d[CAN_BYTE_MUX_INFO] * CAN_MUX_MAXNM_SCALE;
                     gotMaxNm              = true;
-                    canData.torque_max_nm = engineMaxNm;
+                    g_can_data.torque_max_nm = engineMaxNm;
                     Serial.printf("[CAN] Engine max torque: %u Nm\n", engineMaxNm);
                 }
             } else {
                 if (msg.data_length_code < (CAN_BYTE_TORQUE_ACTUAL + 1)) break;
                 if (d[CAN_BYTE_TORQUE_ACTUAL] != CAN_TORQUE_FAULT) {
-                    canData.torque_actual    = d[CAN_BYTE_TORQUE_ACTUAL];
-                    canData.torque_actual_nm = (d[CAN_BYTE_TORQUE_ACTUAL] / 255.0f) * engineMaxNm;
+                    g_can_data.torque_actual    = d[CAN_BYTE_TORQUE_ACTUAL];
+                    g_can_data.torque_actual_nm = (d[CAN_BYTE_TORQUE_ACTUAL] / 255.0f) * engineMaxNm;
                 }
                 if (d[CAN_BYTE_TORQUE_DEMAND] != CAN_TORQUE_FAULT) {
-                    canData.torque_demand = d[CAN_BYTE_TORQUE_DEMAND];
+                    g_can_data.torque_demand = d[CAN_BYTE_TORQUE_DEMAND];
                 }
                 framesReceived |= FRAME_TORQUE;
             }
@@ -170,14 +171,13 @@ void taskCAN(void* pvParameters) {
     }
 
     if (!initTWAI()) {
-        canData.can_error_flags |= 0x01;
+        g_can_data.can_error_flags |= 0x01;
         vTaskDelete(nullptr);
         return;
     }
 
     twai_message_t rxMsg;
     uint32_t lastFrameMs = millis();
-    uint32_t lastPushMs  = millis();
 
     wdtSubscribe();
 
@@ -186,21 +186,15 @@ void taskCAN(void* pvParameters) {
 
         if (result == ESP_OK) {
             lastFrameMs = millis();
-            canData.can_error_flags &= ~0x02;
+            g_can_data.can_error_flags &= ~0x02;
             parseFrame(rxMsg);
         }
 
         if (millis() - lastFrameMs > CAN_TIMEOUT_MS) {
-            canData.can_error_flags |= 0x02;
+            g_can_data.can_error_flags |= 0x02;
         }
 
         wdtFeed();
-
-        if (millis() - lastPushMs >= 10) {
-            lastPushMs           = millis();
-            canData.timestamp_ms = millis();
-            xQueueSend(dashDataQueue, &canData, 0);
-            framesReceived = 0;
-        }
+        // Queue push removed — task_sensors assembles complete DashData and owns the push.
     }
 }

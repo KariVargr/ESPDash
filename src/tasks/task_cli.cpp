@@ -3,10 +3,16 @@
 #include "../shared_data.h"
 #include "../nvs_config.h"
 #include "../task_wdt.h"
+#include "../sim_data.h"
 #include "task_display.h"
 #include <Arduino.h>
 #include "esp_system.h"
 #include <Preferences.h>
+
+// ── Simulation mode globals ───────────────────────────────────
+volatile bool     g_sim_active = false;
+DashData          g_sim_data   = {};
+SemaphoreHandle_t simMutex     = nullptr;
 
 // ============================================================
 //  task_cli.cpp — Serial command interface
@@ -65,22 +71,26 @@ static const char* layoutName(uint8_t m) {
 
 static void cmdHelp() {
     cliPrintln("");
-    cliPrintln("┌─────────────────────────────────────────────────┐");
-    cliPrintln("│  ESPDASH CLI — commands                         │");
-    cliPrintln("├──────────────────┬──────────────────────────────┤");
-    cliPrintln("│  help            │ this list                    │");
-    cliPrintln("│  show            │ live sensor snapshot         │");
-    cliPrintln("│  cal             │ list thresholds              │");
-    cliPrintln("│  cal <f> <v>     │ set threshold, save to NVS   │");
-    cliPrintln("│  disp            │ list display layout config   │");
-    cliPrintln("│  disp <f> <v>    │ set layout field, save       │");
-    cliPrintln("│  feat            │ list feature flags           │");
-    cliPrintln("│  feat <f> <0|1>  │ set flag, save, reboot       │");
-    cliPrintln("│  reset           │ restore factory defaults     │");
-    cliPrintln("│  crash           │ print last crash log         │");
-    cliPrintln("│  tasks           │ FreeRTOS task health         │");
-    cliPrintln("│  reboot          │ restart ESP32                │");
-    cliPrintln("└──────────────────┴──────────────────────────────┘");
+    cliPrintln("┌────────────────────────┬──────────────────────────────────────┐");
+    cliPrintln("│  help                  │ this list                            │");
+    cliPrintln("│  show                  │ live sensor snapshot                 │");
+    cliPrintln("│  cal                   │ list thresholds                      │");
+    cliPrintln("│  cal <f> <v>           │ set threshold, save to NVS           │");
+    cliPrintln("│  disp                  │ list display layout config           │");
+    cliPrintln("│  disp <f> <v>          │ set layout field, save               │");
+    cliPrintln("│  feat                  │ list feature flags                   │");
+    cliPrintln("│  feat <f> <0|1>        │ set flag, save, reboot               │");
+    cliPrintln("├────────────────────────┼──────────────────────────────────────┤");
+    cliPrintln("│  sim                   │ show sim status + injected values    │");
+    cliPrintln("│  sim on / sim off      │ enable / disable simulation mode     │");
+    cliPrintln("│  sim demo              │ load running-engine test scenario    │");
+    cliPrintln("│  sim set <field> <val> │ set one DashData field               │");
+    cliPrintln("├────────────────────────┼──────────────────────────────────────┤");
+    cliPrintln("│  reset                 │ restore factory defaults             │");
+    cliPrintln("│  crash                 │ print last crash log                 │");
+    cliPrintln("│  tasks                 │ FreeRTOS task health                 │");
+    cliPrintln("│  reboot                │ restart ESP32                        │");
+    cliPrintln("└────────────────────────┴──────────────────────────────────────┘");
 }
 
 static void cmdShow() {
@@ -137,7 +147,11 @@ static void cmdCal() {
     cliPrintln("── Gauge calibration ───────────────────────────────");
     Serial.printf("  coolant_min_c        = %d\n",   c.coolant_min_c);
     Serial.printf("  coolant_max_c        = %d\n",   c.coolant_max_c);
+    Serial.printf("  coolant_duty_min     = %u  (duty at cold peg, 0-1023)\n", c.coolant_duty_min);
+    Serial.printf("  coolant_duty_max     = %u  (duty at hot peg,  0-1023)\n", c.coolant_duty_max);
     Serial.printf("  oil_psi_max          = %.1f\n", c.oil_psi_max);
+    Serial.printf("  oil_duty_min         = %u  (duty at zero PSI, 0-1023)\n", c.oil_duty_min);
+    Serial.printf("  oil_duty_max         = %u  (duty at max PSI,  0-1023)\n", c.oil_duty_max);
     Serial.printf("  tach_ppr             = %u\n",   c.tach_ppr);
     Serial.printf("  oil_lt_temp_min_c    = %d\n",   c.oil_lt_temp_min_c);
     Serial.printf("  oil_lt_temp_max_c    = %d\n",   c.oil_lt_temp_max_c);
@@ -181,7 +195,11 @@ static void cmdCalSet(const char* field, const char* valStr) {
     // Gauge calibration
     if      (strcmp(field, "coolant_min_c")        == 0) calCfg.coolant_min_c        = (uint8_t)ival;
     else if (strcmp(field, "coolant_max_c")        == 0) calCfg.coolant_max_c        = (uint8_t)ival;
+    else if (strcmp(field, "coolant_duty_min")     == 0) calCfg.coolant_duty_min     = (uint16_t)constrain(ival, 0, 1023);
+    else if (strcmp(field, "coolant_duty_max")     == 0) calCfg.coolant_duty_max     = (uint16_t)constrain(ival, 0, 1023);
     else if (strcmp(field, "oil_psi_max")          == 0) calCfg.oil_psi_max          = fval;
+    else if (strcmp(field, "oil_duty_min")         == 0) calCfg.oil_duty_min         = (uint16_t)constrain(ival, 0, 1023);
+    else if (strcmp(field, "oil_duty_max")         == 0) calCfg.oil_duty_max         = (uint16_t)constrain(ival, 0, 1023);
     else if (strcmp(field, "tach_ppr")             == 0) calCfg.tach_ppr             = (uint8_t)ival;
     else if (strcmp(field, "oil_lt_temp_min_c")    == 0) calCfg.oil_lt_temp_min_c    = (int16_t)ival;
     else if (strcmp(field, "oil_lt_temp_max_c")    == 0) calCfg.oil_lt_temp_max_c    = (int16_t)ival;
@@ -404,6 +422,121 @@ static void cmdDispSet(const char* field, const char* valStr) {
     Serial.printf("  OK: %s = %s  (saved — live on next frame)\n", field, valStr);
 }
 
+// ── Simulation commands ───────────────────────────────────────
+
+static void cmdSim() {
+    cliPrintln("");
+    Serial.printf("  Simulation mode: %s\n", g_sim_active ? "ON" : "off");
+    if (!g_sim_active) {
+        cliPrintln("  Hardware active. Use 'sim on' or 'sim demo' to enable.");
+        cliPrintln("  sim set <field> <value> works regardless of sim state.");
+        return;
+    }
+    DashData d = {};
+    if (xSemaphoreTake(simMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+        d = g_sim_data;
+        xSemaphoreGive(simMutex);
+    }
+    cliPrintln("── CAN fields (injected) ───────────────────────────");
+    Serial.printf("  rpm        = %u\n",     d.rpm);
+    Serial.printf("  coolant    = %u °C\n",  d.coolant_temp_c);
+    Serial.printf("  iat        = %u °C\n",  d.iat_c);
+    Serial.printf("  boost      = %u kPa\n", d.map_kpa);
+    Serial.printf("  mil        = %s\n",     d.mil_on    ? "ON" : "off");
+    Serial.printf("  cruise     = %s\n",     d.cruise_on ? "ON" : "off");
+    Serial.printf("  trq_a      = %u  (%.0f Nm)\n", d.torque_actual, d.torque_actual_nm);
+    Serial.printf("  trq_d      = %u\n",     d.torque_demand);
+    Serial.printf("  trq_nm     = %u Nm  (engine max)\n", d.torque_max_nm);
+    cliPrintln("── Sensor fields (injected) ────────────────────────");
+    Serial.printf("  oilp       = %.1f PSI\n", d.oil_pressure_psi);
+    Serial.printf("  egt        = %.1f °C\n",  d.egt_celsius);
+    Serial.printf("  speed      = %u km/h\n",  d.vss_kmh);
+    Serial.printf("  oilt       = %d °C\n",    (int)d.oil_temp_c - 40);
+    Serial.printf("  oillvl     = %u %%\n",    d.oil_level);
+    Serial.printf("  can_err    = 0x%02X\n",   d.can_error_flags);
+    cliPrintln("");
+    cliPrintln("Usage:  sim set <field> <value>   e.g.  sim set rpm 2500");
+    cliPrintln("        sim off   — resume hardware");
+    cliPrintln("        sim demo  — reload running-engine scenario");
+}
+
+static void cmdSimSet(const char* field, const char* valStr) {
+    float fval = atof(valStr);
+    int   ival = atoi(valStr);
+
+    if (xSemaphoreTake(simMutex, pdMS_TO_TICKS(200)) != pdTRUE) {
+        cliPrintln("  ERROR: mutex timeout");
+        return;
+    }
+
+    bool found = true;
+    if      (strcmp(field, "rpm")     == 0) g_sim_data.rpm              = (uint16_t)ival;
+    else if (strcmp(field, "coolant") == 0) g_sim_data.coolant_temp_c   = (uint8_t)ival;
+    else if (strcmp(field, "iat")     == 0) g_sim_data.iat_c            = (uint8_t)ival;
+    else if (strcmp(field, "boost")   == 0) g_sim_data.map_kpa          = (uint16_t)ival;
+    else if (strcmp(field, "mil")     == 0) g_sim_data.mil_on           = (ival != 0);
+    else if (strcmp(field, "cruise")  == 0) g_sim_data.cruise_on        = (ival != 0);
+    else if (strcmp(field, "trq_a")   == 0) {
+        g_sim_data.torque_actual    = (uint8_t)ival;
+        g_sim_data.torque_actual_nm = (ival / 255.0f) * g_sim_data.torque_max_nm;
+    }
+    else if (strcmp(field, "trq_d")   == 0) g_sim_data.torque_demand    = (uint8_t)ival;
+    else if (strcmp(field, "trq_nm")  == 0) {
+        g_sim_data.torque_max_nm    = (uint16_t)ival;
+        g_sim_data.torque_actual_nm = (g_sim_data.torque_actual / 255.0f) * (uint16_t)ival;
+    }
+    else if (strcmp(field, "oilp")    == 0) g_sim_data.oil_pressure_psi = fval;
+    else if (strcmp(field, "egt")     == 0) g_sim_data.egt_celsius      = fval;
+    else if (strcmp(field, "speed")   == 0) g_sim_data.vss_kmh          = (uint16_t)ival;
+    else if (strcmp(field, "oilt")    == 0) g_sim_data.oil_temp_c       = (uint8_t)(ival + 40);
+    else if (strcmp(field, "oillvl")  == 0) g_sim_data.oil_level        = (uint8_t)ival;
+    else if (strcmp(field, "can_err") == 0) g_sim_data.can_error_flags  = (uint8_t)ival;
+    else { found = false; }
+
+    xSemaphoreGive(simMutex);
+
+    if (!found) {
+        Serial.printf("  ERROR: unknown field '%s'\n", field);
+        cliPrintln("  CAN:    rpm coolant iat boost mil cruise trq_a trq_d trq_nm");
+        cliPrintln("  Sensor: oilp egt speed oilt oillvl can_err");
+        return;
+    }
+    Serial.printf("  OK: sim.%s = %s\n", field, valStr);
+}
+
+static void cmdSimDemo() {
+    if (xSemaphoreTake(simMutex, pdMS_TO_TICKS(200)) != pdTRUE) {
+        cliPrintln("  ERROR: mutex timeout");
+        return;
+    }
+    g_sim_data                  = {};
+    g_sim_data.rpm              = 1500;
+    g_sim_data.coolant_temp_c   = 90;
+    g_sim_data.iat_c            = 28;
+    g_sim_data.map_kpa          = 125;
+    g_sim_data.mil_on           = false;
+    g_sim_data.cruise_on        = false;
+    g_sim_data.torque_max_nm    = 255;
+    g_sim_data.torque_actual    = 80;
+    g_sim_data.torque_actual_nm = (80.0f / 255.0f) * 255.0f;
+    g_sim_data.torque_demand    = 60;
+    g_sim_data.oil_pressure_psi = 44.5f;
+    g_sim_data.egt_celsius      = 380.0f;
+    g_sim_data.vss_kmh          = 0;
+    g_sim_data.oil_temp_c       = 130;   // 90°C display (130-40=90)
+    g_sim_data.oil_level        = 82;
+    g_sim_data.can_error_flags  = 0x00;
+    xSemaphoreGive(simMutex);
+
+    g_sim_active = true;
+    cliPrintln("  Demo scenario loaded — sim ON:");
+    cliPrintln("    RPM 1500 | Coolant 90°C | EGT 380°C");
+    cliPrintln("    Oil 44.5 PSI | Oil temp 90°C | Oil level 82%");
+    cliPrintln("    Boost 125 kPa | IAT 28°C | MIL off | Cruise off");
+    cliPrintln("  Type 'show' to verify.  'sim set <f> <v>' to adjust.");
+    cliPrintln("  Type 'sim off' to resume hardware.");
+}
+
 static void cmdTasks() {
     cliPrintln("");
     cliPrintln("── FreeRTOS tasks ──────────────────────────────────");
@@ -447,6 +580,26 @@ static void dispatch(char* line) {
         if (arg1 && arg2) cmdFeatSet(arg1, arg2);
         else              cmdFeat();
     }
+    else if (strcmp(cmd, "sim") == 0) {
+        if (!arg1) {
+            cmdSim();
+        } else if (strcmp(arg1, "on") == 0) {
+            g_sim_active = true;
+            cliPrintln("  Sim ON — hardware bypassed. Type 'sim' to inspect/set values.");
+        } else if (strcmp(arg1, "off") == 0) {
+            g_sim_active = false;
+            cliPrintln("  Sim OFF — hardware resumed.");
+        } else if (strcmp(arg1, "demo") == 0) {
+            cmdSimDemo();
+        } else if (strcmp(arg1, "set") == 0) {
+            char* arg3 = strtok(nullptr, " \t");
+            if (arg2 && arg3) cmdSimSet(arg2, arg3);
+            else cliPrintln("  Usage: sim set <field> <value>   e.g.  sim set rpm 2500");
+        } else {
+            Serial.printf("  Unknown sim subcommand '%s'\n", arg1);
+            cliPrintln("  Usage: sim | sim on | sim off | sim demo | sim set <f> <v>");
+        }
+    }
     else if (strcmp(cmd, "reboot") == 0) {
         cliPrintln("  Rebooting...");
         vTaskDelay(pdMS_TO_TICKS(200));
@@ -459,6 +612,8 @@ static void dispatch(char* line) {
 
 // ── Task ─────────────────────────────────────────────────────
 void taskCLI(void* pvParameters) {
+    simMutex = xSemaphoreCreateMutex();
+
     Serial.println("[CLI] Task started on core " +
                    String(xPortGetCoreID()));
     Serial.println("[CLI] Type 'help' for commands");
