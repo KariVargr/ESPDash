@@ -22,10 +22,13 @@ struct DashData {
     // --- From EDC15P+ CAN RX ---
     uint16_t  rpm;              // 0–8000 RPM (Motor1 0x280)
     uint8_t   coolant_temp_c;   // degrees C  (Motor2 0x288 byte 1)
-    uint8_t   iat_c;            // intake air temp °C (Motor2 0x288 byte 2)
+    int8_t    iat_c;            // outside air temp °C (Motor3 0x380 byte 1, T_AUS — anmLTF)
     uint16_t  map_kpa;          // manifold absolute pressure kPa (0x290)
-    bool      mil_on;           // MIL lamp active (0x540 bit 0)
-    bool      cruise_on;        // cruise control active (0x540 bit 1)
+    bool      mil_on;           // MIL lamp active (0x480 Motor5 byte 1 bit 3)
+    uint8_t   mil_type;         // MIL fault category (0x480 byte 6 bits 4-7): 0=none 1=Engine 2=Emissions 3=TooFast
+    bool      cruise_on;        // cruise control active (0x480 Motor5 byte 6 bit 2)
+    bool      preheat_on;       // VGL_B: glow plug preheat needed (0x380 byte 0 bit 0, RCOS gsmGLUEH)
+    bool      glow_plug_on;     // cylinder glow plug dash indicator (0x480 Motor5 byte 1 bit 1)
     uint8_t   torque_actual;    // actual engine torque 0-100% (Motor6 0x488 byte 2)
     uint8_t   torque_demand;    // driver demand torque 0-100% (Motor6 0x488 byte 1)
     float     torque_actual_nm; // actual torque in Nm (scaled by torque_max_nm)

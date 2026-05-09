@@ -26,11 +26,11 @@
 //
 //  Temperature encoding (VAG xcdUMRT type, confirmed from doc):
 //    raw = (°C * 0.75) + 48
-//    0x00 = not fitted,  0xFF = sensor fault
+//    0x00 and 0xFF both trigger ECU fault — set S_xxx=1 when sensor absent
 // ============================================================
 
 // ── Kombi1: vehicle speed ───────────────────────────────────
-static void sendKombi1(uint16_t speedKMH) {
+static void sendKombi1(uint16_t speedKMH, bool glowPlugOn) {
     uint16_t raw = (uint16_t)(speedKMH * 100);
 
     // V_AKT_KO1 is 15 bits at bit address 25:
@@ -47,7 +47,7 @@ static void sendKombi1(uint16_t speedKMH) {
     msg.extd             = 0;
     msg.rtr              = 0;
 
-    msg.data[0] = 0x00;    // status byte: forward, no warnings
+    msg.data[0] = glowPlugOn ? 0x80 : 0x00;  // L_VGL bit 7: glow plug lamp echo
     msg.data[1] = 0x00;    // status byte: no brake info
     msg.data[2] = 0x00;    // IN_TANK / S_TANK — not fitted
     msg.data[3] = byte3;   // Q_V + V_AKT_KO1 low 7 bits
@@ -60,13 +60,12 @@ static void sendKombi1(uint16_t speedKMH) {
 }
 
 // ── Kombi2: temperatures ────────────────────────────────────
-static void sendKombi2(uint8_t oilTempC, uint8_t outsideTempC,
+static void sendKombi2(uint8_t oilTempC, int8_t outsideTempC,
                        bool oilFault, bool outsideFault) {
     // Status byte: set fault bits if sensors are bad
-    uint8_t status = 0x00;
+    uint8_t status = 0x04;              // S_WTF always set — not providing coolant, ECU uses own sensor
     if (outsideFault) status |= 0x01;   // S_UTF
     if (oilFault)     status |= 0x02;   // S_OTF
-    // S_WTF (bit 2) — coolant: not sending, leave 0
 
     uint8_t tUtf = outsideFault ? VAG_TEMP_ERROR :
                    VAG_TEMP_ENCODE(outsideTempC);
@@ -110,7 +109,7 @@ void taskCANTX(void* pvParameters) {
 
         // ── Kombi1 every 20ms ───────────────────────────────
         if (now - lastKombi1 >= CAN_TX_KOMBI1_MS) {
-            sendKombi1(data.vss_kmh);
+            sendKombi1(data.vss_kmh, data.glow_plug_on);
             lastKombi1 = now;
         }
 
@@ -118,7 +117,7 @@ void taskCANTX(void* pvParameters) {
         if (now - lastKombi2 >= CAN_TX_KOMBI2_MS) {
             // Oil temp from Oil Level/Temp sensor (not from EDC CAN)
             // oil_temp_c is populated by task_sensors from oil level/temp sensor
-            // IAT from EDC CAN used as outside air temp substitute
+            // T_AUS from Motor3 (0x380 byte 1) — outside air temperature
             bool oilFault     = (data.oil_temp_c == 0);   // 0 = not yet valid
             bool outsideFault = (data.iat_c == 0);
 

@@ -80,6 +80,10 @@ static void cmdHelp() {
     cliPrintln("│  disp <f> <v>          │ set layout field, save               │");
     cliPrintln("│  feat                  │ list feature flags                   │");
     cliPrintln("│  feat <f> <0|1>        │ set flag, save, reboot               │");
+    cliPrintln("│  out                   │ list L293D channel assignments       │");
+    cliPrintln("│  out ch<1-4> <0-8>     │ assign channel to function, save     │");
+    cliPrintln("│  neo                   │ list NeoPixel pixel assignments      │");
+    cliPrintln("│  neo px<0-7> <0-7>     │ assign pixel to function, save       │");
     cliPrintln("├────────────────────────┼──────────────────────────────────────┤");
     cliPrintln("│  sim                   │ show sim status + injected values    │");
     cliPrintln("│  sim on / sim off      │ enable / disable simulation mode     │");
@@ -101,14 +105,19 @@ static void cmdShow() {
     cliPrintln("── CAN RX ──────────────────────────────");
     Serial.printf("  RPM          : %u\n",    d.rpm);
     Serial.printf("  Coolant      : %u °C\n", d.coolant_temp_c);
-    Serial.printf("  IAT          : %u °C\n", d.iat_c);
+    Serial.printf("  T_AUS        : %d °C\n", (int)d.iat_c);
     Serial.printf("  MAP          : %u kPa\n",d.map_kpa);
     // Convert MAP kPa to boost PSI gauge pressure
     float boostPSI = ((float)d.map_kpa - 101.325f) * 0.145038f;
     if (boostPSI < 0) boostPSI = 0;
     Serial.printf("  Boost        : %.1f PSI\n", boostPSI);
-    Serial.printf("  MIL          : %s\n",    d.mil_on    ? "ON"  : "off");
-    Serial.printf("  Cruise       : %s\n",    d.cruise_on ? "ON"  : "off");
+    static const char* milTypeStr[] = { "none", "Engine Failure", "Emissions Failure", "Too Fast" };
+    uint8_t mt = d.mil_type < 4 ? d.mil_type : 0;
+    Serial.printf("  MIL          : %s  type=%u (%s)\n",
+                  d.mil_on ? "ON" : "off", d.mil_type, milTypeStr[mt]);
+    Serial.printf("  Cruise       : %s\n",    d.cruise_on   ? "ON"  : "off");
+    Serial.printf("  Preheat      : %s  (VGL_B glow plug preheat needed)\n", d.preheat_on ? "ON" : "off");
+    Serial.printf("  Glow plug    : %s\n",                             d.glow_plug_on ? "ON" : "off");
 
     Serial.printf("  Torque actual : %.0f Nm  (%u%%)\n",
                   d.torque_actual_nm,
@@ -174,9 +183,15 @@ static void cmdCal() {
     Serial.printf("  oilprs_danger_psi    = %.1f PSI  (danger when <)\n", c.oilprs_danger_psi);
     cliPrintln("── Light thresholds ────────────────────────────────");
     Serial.printf("  oil_pressure_low_psi = %.1f PSI\n", c.oil_pressure_low_psi);
-    Serial.printf("  coolant_high_c       = %u °C\n",    c.coolant_high_c);
+    Serial.printf("  coolant_high_c       = %u °C   (NeoPixel temp: orange, MIL blink)\n", c.coolant_high_c);
+    Serial.printf("  coolant_danger_c     = %u °C   (NeoPixel temp: red)\n",               c.coolant_danger_c);
+    cliPrintln("── NeoPixel LED strip (GPIO 4) ─────────────────────");
+    Serial.printf("  neopixel_count       = %u     (LEDs in strip)\n",   c.neopixel_count);
+    Serial.printf("  neopixel_brightness  = %u     (0-255)\n",           c.neopixel_brightness);
+    cliPrintln("  Pixel function assignments: see  neo  command");
+    cliPrintln("  Enable/disable strip: feat feat_neopixel 1|0  (reboot required)");
     cliPrintln("");
-    cliPrintln("Usage:  cal <field> <value>   e.g.  cal egt_warn 720");
+    cliPrintln("Usage:  cal <field> <value>   e.g.  cal neopixel_brightness 200");
 }
 
 // Parse and apply a single "cal field value" command
@@ -223,6 +238,14 @@ static void cmdCalSet(const char* field, const char* valStr) {
     // Light thresholds
     else if (strcmp(field, "oil_pressure_low_psi") == 0) calCfg.oil_pressure_low_psi = fval;
     else if (strcmp(field, "coolant_high_c")       == 0) calCfg.coolant_high_c       = (uint8_t)ival;
+    else if (strcmp(field, "coolant_danger_c")     == 0) calCfg.coolant_danger_c     = (uint8_t)ival;
+    // NeoPixel config
+    else if (strcmp(field, "boost_duty_min")       == 0) calCfg.boost_duty_min       = (uint16_t)constrain(ival, 0, 1023);
+    else if (strcmp(field, "boost_duty_max")       == 0) calCfg.boost_duty_max       = (uint16_t)constrain(ival, 0, 1023);
+    else if (strcmp(field, "oillvl_duty_min")      == 0) calCfg.oillvl_duty_min      = (uint16_t)constrain(ival, 0, 1023);
+    else if (strcmp(field, "oillvl_duty_max")      == 0) calCfg.oillvl_duty_max      = (uint16_t)constrain(ival, 0, 1023);
+    else if (strcmp(field, "neopixel_count")       == 0) calCfg.neopixel_count       = (uint8_t)constrain(ival, 1, 255);
+    else if (strcmp(field, "neopixel_brightness")  == 0) calCfg.neopixel_brightness  = (uint8_t)constrain(ival, 0, 255);
     else { found = false; }
 
     xSemaphoreGive(calMutex);
@@ -286,13 +309,17 @@ static void cmdFeat() {
     Serial.printf("  feat_oil_pressure    = %s  Oil pressure ADC (GPIO 34)\n",               yn(cfg.feat_oil_pressure));
     Serial.printf("  feat_cantx_kombi1    = %s  Kombi1 0x320 speed TX (needs feat_vss)\n",  yn(cfg.feat_cantx_kombi1));
     Serial.printf("  feat_cantx_kombi2    = %s  Kombi2 0x420 temp TX\n",                     yn(cfg.feat_cantx_kombi2));
-    Serial.printf("  feat_ambient_temp    = %s  IAT as outside temp in Kombi2\n",            yn(cfg.feat_ambient_temp));
+    Serial.printf("  feat_ambient_temp    = %s  T_AUS (Motor3) as outside temp in Kombi2\n", yn(cfg.feat_ambient_temp));
     cliPrintln("── CAN RX frames (disable if frame absent on your ECU) ──");
     Serial.printf("  feat_can_rpm         = %s  parse 0x280 Motor1  — RPM + load\n",         yn(cfg.feat_can_rpm));
-    Serial.printf("  feat_can_temps       = %s  parse 0x288 Motor2  — coolant + IAT\n",      yn(cfg.feat_can_temps));
+    Serial.printf("  feat_can_temps       = %s  parse 0x288 Motor2  — coolant temp only\n",   yn(cfg.feat_can_temps));
     Serial.printf("  feat_can_boost       = %s  parse 0x290         — MAP / boost kPa\n",    yn(cfg.feat_can_boost));
-    Serial.printf("  feat_can_mil         = %s  parse 0x540         — MIL + cruise\n",       yn(cfg.feat_can_mil));
-    Serial.printf("  feat_can_torque      = %s  parse 0x480/0x488   — engine torque\n",      yn(cfg.feat_can_torque));
+    Serial.printf("  feat_can_torque      = %s  parse 0x480/0x488   — torque, MIL, cruise, glow plug\n", yn(cfg.feat_can_torque));
+    Serial.printf("  feat_can_preheat     = %s  parse 0x380 Motor3  — VGL_B preheat + T_AUS outside temp\n", yn(cfg.feat_can_preheat));
+    cliPrintln("── NeoPixel indicator LEDs (GPIO 4, WS2812B strip) ──────");
+    Serial.printf("  feat_neopixel        = %s  NeoPixel strip enable\n", yn(cfg.feat_neopixel));
+    cliPrintln("  Pixel indices / brightness: see  cal  command");
+    cliPrintln("  L293D cluster outputs: see  out  command");
 
     cliPrintln("");
     cliPrintln("Cascade rules:");
@@ -300,7 +327,7 @@ static void cmdFeat() {
     cliPrintln("  feat_oil_lt+feat_ambient=false → feat_cantx_kombi2 forced off");
     cliPrintln("  all feat_can_* + both cantx = off → TWAI not started");
     cliPrintln("");
-    cliPrintln("Usage:  feat <name> <1|0>   e.g.  feat feat_can_boost 0");
+    cliPrintln("Usage:  feat <name> <1|0>   e.g.  feat feat_neopixel 1");
     cliPrintln("        Then reboot:               reboot");
 }
 
@@ -323,8 +350,9 @@ static void cmdFeatSet(const char* field, const char* valStr) {
     else if (strcmp(field, "feat_can_rpm")      == 0) calCfg.feat_can_rpm      = val;
     else if (strcmp(field, "feat_can_temps")    == 0) calCfg.feat_can_temps    = val;
     else if (strcmp(field, "feat_can_boost")    == 0) calCfg.feat_can_boost    = val;
-    else if (strcmp(field, "feat_can_mil")      == 0) calCfg.feat_can_mil      = val;
     else if (strcmp(field, "feat_can_torque")   == 0) calCfg.feat_can_torque   = val;
+    else if (strcmp(field, "feat_can_preheat")  == 0) calCfg.feat_can_preheat  = val;
+    else if (strcmp(field, "feat_neopixel")     == 0) calCfg.feat_neopixel     = val;
     else { found = false; }
 
     xSemaphoreGive(calMutex);
@@ -440,7 +468,7 @@ static void cmdSim() {
     cliPrintln("── CAN fields (injected) ───────────────────────────");
     Serial.printf("  rpm        = %u\n",     d.rpm);
     Serial.printf("  coolant    = %u °C\n",  d.coolant_temp_c);
-    Serial.printf("  iat        = %u °C\n",  d.iat_c);
+    Serial.printf("  iat        = %d °C\n",  (int)d.iat_c);
     Serial.printf("  boost      = %u kPa\n", d.map_kpa);
     Serial.printf("  mil        = %s\n",     d.mil_on    ? "ON" : "off");
     Serial.printf("  cruise     = %s\n",     d.cruise_on ? "ON" : "off");
@@ -451,7 +479,8 @@ static void cmdSim() {
     Serial.printf("  oilp       = %.1f PSI\n", d.oil_pressure_psi);
     Serial.printf("  egt        = %.1f °C\n",  d.egt_celsius);
     Serial.printf("  speed      = %u km/h\n",  d.vss_kmh);
-    Serial.printf("  oilt       = %d °C\n",    (int)d.oil_temp_c - 40);
+    if (d.oil_temp_c == 0) cliPrintln("  oilt       = ---  (0 = signal lost)");
+    else Serial.printf("  oilt       = %d °C\n", (int)d.oil_temp_c - 40);
     Serial.printf("  oillvl     = %u %%\n",    d.oil_level);
     Serial.printf("  can_err    = 0x%02X\n",   d.can_error_flags);
     cliPrintln("");
@@ -472,7 +501,7 @@ static void cmdSimSet(const char* field, const char* valStr) {
     bool found = true;
     if      (strcmp(field, "rpm")     == 0) g_sim_data.rpm              = (uint16_t)ival;
     else if (strcmp(field, "coolant") == 0) g_sim_data.coolant_temp_c   = (uint8_t)ival;
-    else if (strcmp(field, "iat")     == 0) g_sim_data.iat_c            = (uint8_t)ival;
+    else if (strcmp(field, "iat")     == 0) g_sim_data.iat_c            = (int8_t)ival;
     else if (strcmp(field, "boost")   == 0) g_sim_data.map_kpa          = (uint16_t)ival;
     else if (strcmp(field, "mil")     == 0) g_sim_data.mil_on           = (ival != 0);
     else if (strcmp(field, "cruise")  == 0) g_sim_data.cruise_on        = (ival != 0);
@@ -537,6 +566,137 @@ static void cmdSimDemo() {
     cliPrintln("  Type 'sim off' to resume hardware.");
 }
 
+// ── Out command — L293D channel assignment ────────────────────
+static const char* chFuncName(uint8_t fn) {
+    switch (fn) {
+    case 0: return "none";
+    case 1: return "coolant";
+    case 2: return "oil_press";
+    case 3: return "mil";
+    case 4: return "cruise";
+    case 5: return "glow";
+    case 6: return "preheat";
+    case 7: return "oil_level";
+    case 8: return "boost";
+    default: return "?";
+    }
+}
+
+static void cmdOut() {
+    CalConfig cfg = nvsSnapshot();
+    cliPrintln("");
+    cliPrintln("── L293D Output Channels ───────────────────────────");
+    Serial.printf("  ch1 (GPIO 33) = %u  %s\n", cfg.ch1_func, chFuncName(cfg.ch1_func));
+    Serial.printf("  ch2 (GPIO 32) = %u  %s\n", cfg.ch2_func, chFuncName(cfg.ch2_func));
+    Serial.printf("  ch3 (GPIO 14) = %u  %s\n", cfg.ch3_func, chFuncName(cfg.ch3_func));
+    Serial.printf("  ch4 (GPIO 13) = %u  %s\n", cfg.ch4_func, chFuncName(cfg.ch4_func));
+    cliPrintln("── Function IDs ────────────────────────────────────");
+    cliPrintln("  0=none      1=coolant    2=oil_press  3=mil");
+    cliPrintln("  4=cruise    5=glow       6=preheat    7=oil_level  8=boost");
+    cliPrintln("");
+    cliPrintln("Changes take effect immediately — no reboot needed.");
+    cliPrintln("Usage:  out ch<1-4> <0-8>   e.g.  out ch3 5");
+}
+
+static void cmdOutSet(const char* channel, const char* valStr) {
+    int fn = atoi(valStr);
+    if (fn < 0 || fn >= CH_FUNC_COUNT) {
+        Serial.printf("  ERROR: func id %d out of range (0-%d)\n", fn, CH_FUNC_COUNT - 1);
+        return;
+    }
+
+    if (xSemaphoreTake(calMutex, pdMS_TO_TICKS(200)) != pdTRUE) {
+        cliPrintln("  ERROR: mutex timeout");
+        return;
+    }
+
+    bool found = true;
+    if      (strcmp(channel, "ch1") == 0) calCfg.ch1_func = (uint8_t)fn;
+    else if (strcmp(channel, "ch2") == 0) calCfg.ch2_func = (uint8_t)fn;
+    else if (strcmp(channel, "ch3") == 0) calCfg.ch3_func = (uint8_t)fn;
+    else if (strcmp(channel, "ch4") == 0) calCfg.ch4_func = (uint8_t)fn;
+    else { found = false; }
+
+    xSemaphoreGive(calMutex);
+
+    if (!found) {
+        Serial.printf("  ERROR: unknown channel '%s' — use ch1 ch2 ch3 ch4\n", channel);
+        return;
+    }
+
+    nvsSave();
+    Serial.printf("  OK: %s → %s (%d) — active next cycle\n",
+                  channel, chFuncName((uint8_t)fn), fn);
+}
+
+// ── Neo command — NeoPixel pixel function assignment ──────────
+static const char* neoFuncName(uint8_t fn) {
+    switch (fn) {
+    case NEO_FUNC_NONE:    return "none";
+    case NEO_FUNC_MIL:     return "mil";
+    case NEO_FUNC_CRUISE:  return "cruise";
+    case NEO_FUNC_GLOW:    return "glow";
+    case NEO_FUNC_PREHEAT: return "preheat";
+    case NEO_FUNC_COOLANT: return "coolant";
+    case NEO_FUNC_OIL_LOW: return "oil_low";
+    case NEO_FUNC_CAN_ERR: return "can_err";
+    default:               return "?";
+    }
+}
+
+static void cmdNeo() {
+    CalConfig cfg = nvsSnapshot();
+    cliPrintln("");
+    cliPrintln("── NeoPixel pixel function assignments ─────────────");
+    uint8_t n = cfg.neopixel_count < NEO_MAX_PIXELS ? cfg.neopixel_count : NEO_MAX_PIXELS;
+    for (uint8_t i = 0; i < n; i++) {
+        Serial.printf("  px%u = %u  %s\n", i, cfg.neo_px_func[i],
+                      neoFuncName(cfg.neo_px_func[i]));
+    }
+    cliPrintln("── Function IDs ────────────────────────────────────");
+    cliPrintln("  0=none    1=mil     2=cruise  3=glow");
+    cliPrintln("  4=preheat 5=coolant 6=oil_low 7=can_err");
+    cliPrintln("── MIL blink patterns ──────────────────────────────");
+    cliPrintln("  mil_type 1 (Engine)    — triple pulse RED   (3×120ms, 700ms pause)");
+    cliPrintln("  mil_type 2 (Emissions) — slow blink ORANGE  (500ms on/off)");
+    cliPrintln("  mil_type 3 (Too Fast)  — double pulse YELLOW (2×150ms, 600ms pause)");
+    cliPrintln("  oil_low / coolant      — slow blink RED (fallback)");
+    cliPrintln("");
+    cliPrintln("Changes take effect immediately — no reboot needed.");
+    cliPrintln("Usage:  neo px<0-7> <0-7>   e.g.  neo px0 1");
+}
+
+static void cmdNeoSet(const char* pixel, const char* valStr) {
+    if (pixel[0] != 'p' || pixel[1] != 'x' || !isdigit((unsigned char)pixel[2])) {
+        Serial.printf("  ERROR: unknown pixel '%s' — use px0..px%d\n",
+                      pixel, NEO_MAX_PIXELS - 1);
+        return;
+    }
+    int idx = atoi(pixel + 2);
+    if (idx < 0 || idx >= NEO_MAX_PIXELS) {
+        Serial.printf("  ERROR: pixel index %d out of range (0-%d)\n",
+                      idx, NEO_MAX_PIXELS - 1);
+        return;
+    }
+    int fn = atoi(valStr);
+    if (fn < 0 || fn >= NEO_FUNC_COUNT) {
+        Serial.printf("  ERROR: func id %d out of range (0-%d)\n",
+                      fn, NEO_FUNC_COUNT - 1);
+        return;
+    }
+
+    if (xSemaphoreTake(calMutex, pdMS_TO_TICKS(200)) != pdTRUE) {
+        cliPrintln("  ERROR: mutex timeout");
+        return;
+    }
+    calCfg.neo_px_func[idx] = (uint8_t)fn;
+    xSemaphoreGive(calMutex);
+
+    nvsSave();
+    Serial.printf("  OK: px%d → %s (%d) — active next cycle\n",
+                  idx, neoFuncName((uint8_t)fn), fn);
+}
+
 static void cmdTasks() {
     cliPrintln("");
     cliPrintln("── FreeRTOS tasks ──────────────────────────────────");
@@ -579,6 +739,14 @@ static void dispatch(char* line) {
     else if (strcmp(cmd, "feat")  == 0) {
         if (arg1 && arg2) cmdFeatSet(arg1, arg2);
         else              cmdFeat();
+    }
+    else if (strcmp(cmd, "out") == 0) {
+        if (arg1 && arg2) cmdOutSet(arg1, arg2);
+        else              cmdOut();
+    }
+    else if (strcmp(cmd, "neo") == 0) {
+        if (arg1 && arg2) cmdNeoSet(arg1, arg2);
+        else              cmdNeo();
     }
     else if (strcmp(cmd, "sim") == 0) {
         if (!arg1) {

@@ -19,11 +19,13 @@ as a Kombi (instrument cluster) replacement.
 | Oil pressure | 0–5V transducer | ADC1 GPIO 34 (via divider) |
 | VSS speed | 4PPM pulse sensor | PCNT GPIO 35 (via divider) |
 | Oil level/temp | 12V pulse sensor (Oil Level/Temp) | GPIO 36 (via divider + zener) |
-| Coolant gauge | Air-core + trigger switch module | PWM GPIO 32 |
-| Oil pressure gauge | Air-core + trigger switch module | PWM GPIO 33 |
-| Tach gauge | Air-core, 5V square wave | LEDC GPIO 25 → NPN |
-| MIL light | 12V pull-to-ground | PC817 GPIO 14 |
-| Cruise light | 12V pull-to-ground | PC817 GPIO 13 |
+| Tach gauge | Air-core, 5V square wave | LEDC GPIO 23 → NPN |
+| L293DN output driver | 4-channel H-bridge | CH1=GPIO33 CH2=GPIO32 CH3=GPIO14 CH4=GPIO13 |
+| NeoPixel strip (optional) | WS2812B GRB 5V | GPIO 4 |
+| CH1 (default: coolant gauge) | configurable — any gauge or light | GPIO 33 |
+| CH2 (default: oil pressure gauge) | configurable — any gauge or light | GPIO 32 |
+| CH3 (default: MIL light) | configurable — any gauge or light | GPIO 14 |
+| CH4 (default: cruise light) | configurable — any gauge or light | GPIO 13 |
 
 ---
 
@@ -102,11 +104,11 @@ OIL_LT signal (12V) ──── 10kΩ ──┬──── GPIO 36
 
 ## Tach Level Shift (3.3V → 5V square wave)
 
-The tach gauge expects a 5V square wave. GPIO 25 outputs 3.3V — use a
+The tach gauge expects a 5V square wave. GPIO 23 outputs 3.3V — use a
 single NPN transistor to shift the level:
 
 ```
-GPIO 25 ──── 1kΩ ──── NPN base  (2N2222 or BC547)
+GPIO 23 ──── 1kΩ ──── NPN base  (2N2222 or BC547)
                        NPN emitter ──── GND
 5V rail ──── 10kΩ ─── NPN collector ──── Tach gauge input
 ```
@@ -122,22 +124,114 @@ Output is 5V square wave at 50% duty. Frequency = RPM × 3 / 60.
 
 ---
 
-## Indicator Lights — PC817 Optocoupler
+## L293DN Output Channels
 
-Both MIL and Cruise lights are 12V pull-to-ground circuits. The PC817
-optocoupler provides full isolation between 12V and 3.3V domains:
+Four generic output channels driven by an L293DN H-bridge. Each channel can be
+independently assigned to any gauge (PWM) or light (on/off) function via CLI —
+no reflash required.
+
+### L293DN Wiring
 
 ```
-GPIO 14/13 ──── 330Ω ──── PC817 LED anode
-                           PC817 LED cathode ──── GND
+Pin 1  (EN1,2) ──── 3.3V
+Pin 9  (EN3,4) ──── 3.3V
+Pin 16 (VCC1)  ──── 3.3V
+Pin 8  (VCC2)  ──── 12V cluster supply rail
+Pins 4,5,12,13 ──── GND
 
-PC817 collector ──── 12V indicator supply
-PC817 emitter   ──── GND
+Pin 2  (IN1)  ── GPIO 33 ── Pin 3  (OUT1) ── cluster
+Pin 7  (IN2)  ── GPIO 32 ── Pin 6  (OUT2) ── cluster
+Pin 10 (IN3)  ── GPIO 14 ── Pin 11 (OUT3) ── cluster
+Pin 15 (IN4)  ── GPIO 13 ── Pin 14 (OUT4) ── cluster
 ```
 
-GPIO HIGH → LED on → transistor conducts → indicator circuit pulls to GND → light on.
+**Inverted drive (VCC2 = 12V):**
+- IN=LOW → output=GND → current flows → load ON / gauge max deflection
+- IN=HIGH → output=12V → no current → load OFF / gauge min deflection
+- PWM duty 0% = ON/max, 100% = OFF/min
 
-LED current = (3.3V − 1.2V Vf) / 330Ω ≈ 6.4mA — within GPIO 12mA source limit.
+### Channel Function IDs
+
+| ID | Name | Type | Source |
+|---|---|---|---|
+| 0 | none | — | channel disabled |
+| 1 | coolant | gauge (PWM) | coolant temp °C |
+| 2 | oil_press | gauge (PWM) | oil pressure PSI |
+| 3 | mil | light (blink) | ECU MIL + oil low + coolant high |
+| 4 | cruise | light (solid) | cruise control active |
+| 5 | glow | light (solid) | glow plug dash indicator |
+| 6 | preheat | light (solid) | glow preheat needed |
+| 7 | oil_level | gauge (PWM) | oil level % |
+| 8 | boost | gauge (PWM) | manifold boost pressure |
+
+### Assigning channels via CLI
+
+```
+out              → list current assignments
+out ch1 8        → assign CH1 to boost gauge (takes effect immediately)
+out ch3 5        → assign CH3 to glow light
+out ch4 0        → disable CH4
+```
+
+Channel assignments persist to NVS. No reboot required.
+
+---
+
+## NeoPixel Indicator Strip (WS2812B)
+
+Optional WS2812B LED strip on **GPIO 4**. Enable with `feat feat_neopixel 1` then reboot.
+Each pixel is independently assigned to one indicator function — up to 8 pixels (`NEO_MAX_PIXELS`).
+
+### Pixel Function IDs
+
+| ID | Name | Color | Behavior |
+|---|---|---|---|
+| 0 | none | — | pixel off |
+| 1 | mil | red / orange / yellow | MIL blink — pattern varies by `mil_type` (see below) |
+| 2 | cruise | green | solid when cruise control active |
+| 3 | glow | amber | solid when glow plug indicator on |
+| 4 | preheat | blue | solid when glow preheat needed (VGL_B) |
+| 5 | coolant | orange / red | orange = warn threshold, red = danger threshold |
+| 6 | oil_low | red | 4 Hz blink when oil pressure below threshold |
+| 7 | can_err | white | fast blink on CAN bus error |
+
+### MIL Blink Patterns (`mil` function, pixel 1)
+
+The MIL pixel blink pattern encodes the ECU fault type from Motor5 byte 6 upper nibble:
+
+| `mil_type` | ECU fault | Pattern | Color |
+|---|---|---|---|
+| 1 | Engine Failure | triple pulse — 3 × 120 ms on/off, 700 ms pause | RED |
+| 2 | Emissions Failure | slow blink — 500 ms on / 500 ms off | ORANGE |
+| 3 | Too Fast | double pulse — 2 × 150 ms on/off, 600 ms pause | YELLOW |
+| 0 / other | unknown / oil low / coolant high | slow blink — 500 ms on / 500 ms off | RED |
+
+### Assigning pixels via CLI
+
+```
+neo              → list current pixel assignments
+neo px0 1        → assign pixel 0 to MIL (takes effect immediately)
+neo px1 2        → assign pixel 1 to cruise
+neo px2 5        → assign pixel 2 to coolant temp indicator
+neo px5 0        → disable pixel 5
+```
+
+Default assignment (8-pixel strip): `px0=mil, px1=cruise, px2=glow, px3=preheat, px4=coolant, px5=oil_low, px6-7=none`
+
+### NeoPixel calibration (via `cal` command)
+
+```
+cal neopixel_count 6        → strip has 6 LEDs
+cal neopixel_brightness 200 → set brightness 0-255
+```
+
+Alert thresholds that drive pixel color changes:
+
+| `cal` field | Default | Effect |
+|---|---|---|
+| `coolant_high_c` | 105 | coolant pixel turns orange above this |
+| `coolant_danger_c` | 115 | coolant pixel turns red above this |
+| `oil_pressure_low_psi` | 10.0 | oil_low pixel blinks below this |
 
 ---
 
@@ -150,7 +244,7 @@ external circuits at power-on:
 |---|---|---|
 | 0 | Boot mode | Leave unconnected |
 | 2 | Onboard LED / boot | Use only as status LED |
-| 5 | VSPI CS0 | Do not use — CAN TX moved to GPIO 17 |
+| 5 | VSPI CS0 | Used as MAX6675 CS — CS idles HIGH (chip deselected), satisfies strapping requirement |
 | 12 | Flash voltage | Do not use — leave unconnected |
 | 15 | UART log | Do not use — Cruise moved to GPIO 13 |
 
@@ -167,10 +261,10 @@ your ECU variant uses different offsets. Each frame can be independently disable
 | ID | `feat_can_*` flag | Content | Byte defines |
 |---|---|---|---|
 | 0x280 | `feat_can_rpm` | RPM + load | `CAN_BYTE_RPM_HI`=2, `CAN_BYTE_RPM_LO`=3, `CAN_BYTE_LOAD`=4 — RPM word /4 |
-| 0x288 | `feat_can_temps` | Coolant + IAT | `CAN_BYTE_COOLANT`=1, `CAN_BYTE_IAT`=2 — VAG encoding: raw=(°C×0.75)+48 |
+| 0x288 | `feat_can_temps` | Coolant temp | `CAN_BYTE_COOLANT`=1 — VAG encoding: raw=(°C×0.75)+48 |
 | 0x290 | `feat_can_boost` | MAP/boost kPa | `CAN_BYTE_MAP`=2 × `CAN_BOOST_MULTIPLIER`=2 — **verify with sniffer; absent on some variants** |
-| 0x540 | `feat_can_mil` | MIL + cruise | `CAN_BYTE_FLAGS`=0, `CAN_BIT_MIL`=0x01, `CAN_BIT_CRUISE`=0x02 |
-| 0x480 | `feat_can_torque` | Motor5 MUX — engine max torque | `CAN_BYTE_MUX_COD`=0, `CAN_BYTE_MUX_INFO`=1, COD `0x00` → INFO×10 = Nm |
+| 0x380 | `feat_can_preheat` | Outside air temp + glow preheat | `CAN_BYTE_T_AUS`=1 (VAG encoded → `iat_c`), `CAN_BYTE_PREHEAT`=0 bit `CAN_BIT_PREHEAT`=0x01 |
+| 0x480 | `feat_can_torque` | Motor5 MUX — MIL + cruise + glow + torque | Byte 1 (`CAN_BYTE_LAMPS`): `CAN_BIT_GLOWPLUG`=0x02, `CAN_BIT_MIL_MOTOR5`=0x08; Byte 6 (`CAN_BYTE_STATUS6`): `CAN_BIT_CRUISE_M5`=0x04, MIL type bits[7:4]; MUX code 0x00 → info×10 = Nm |
 | 0x488 | `feat_can_torque` | Motor6 — desired/actual torque | `CAN_BYTE_TORQUE_DEMAND`=1, `CAN_BYTE_TORQUE_ACTUAL`=2, `0xFF`=fault |
 
 Torque scaling: actual Nm = (raw / 255) × torque_max_nm, where torque_max_nm is read
@@ -219,7 +313,7 @@ Each screen can be set independently to one of four layouts:
 | 0 | EGT | MAX6675 SPI | °C | High = bad |
 | 1 | OILT | Oil Level/Temp sensor | °C | High = bad |
 | 2 | BST | MAP kPa → gauge pressure | PSI or bar | High = bad |
-| 3 | IAT | CAN 0x288 | °C | High = bad |
+| 3 | IAT | CAN 0x380 Motor3 (T_AUS) — requires `feat_can_preheat` | °C | High = bad |
 | 4 | RPM | CAN 0x280 | RPM | High = bad |
 | 5 | TRQ | CAN 0x488 (Motor6) | Nm | High = bad |
 | 6 | OIL% | Oil Level/Temp sensor | % | **Low = bad** |
@@ -246,10 +340,10 @@ its maximum. Tick marks indicate the warn and danger positions.
 
 ### Default configuration
 
-| Screen | Layout | Sensor A | Sensor B | Sensor C |
+| Screen | Layout | Sensor A | Sensor B | Notes |
 |---|---|---|---|---|
-| OLED 1 (GPIO 21/22) | WIDE | RPM (big, left) | TRQ (small, right) | — |
-| OLED 2 (GPIO 26/27) | TRIPLE | BST | IAT | OILT |
+| OLED 1 (GPIO 21/22) | WIDE | EGT (big, left) | TRQ (small, right) | `s1_wide_right=0` |
+| OLED 2 (GPIO 26/27) | WIDE | OILT (small, left) | RPM (big, right) | `s2_wide_right=1` |
 
 ---
 
@@ -294,6 +388,14 @@ Connect via `pio device monitor`. Type `help` for the full command list.
 | `disp <field> <value>` | Set a display field and save to NVS (live, no reboot) |
 | `feat` | List all feature flags with current state |
 | `feat <flag> <0\|1>` | Enable/disable a feature and save to NVS |
+| `out` | List L293D channel function assignments |
+| `out ch<1-4> <0-8>` | Assign a channel to a function — takes effect immediately |
+| `neo` | List NeoPixel pixel function assignments |
+| `neo px<0-7> <0-7>` | Assign a pixel to a function — takes effect immediately |
+| `sim` | Show simulation mode status and injected values |
+| `sim on / sim off` | Enable/disable simulation mode (bypasses hardware) |
+| `sim demo` | Load a running-engine test scenario |
+| `sim set <field> <val>` | Inject a DashData field value |
 | `reset` | Restore all factory defaults |
 | `crash` | Print last crash/watchdog log from NVS |
 | `tasks` | FreeRTOS task health — stack HWM, priority |
@@ -304,13 +406,13 @@ Connect via `pio device monitor`. Type `help` for the full command list.
 | Field | Default | Description |
 |---|---|---|
 | `s1_layout` | 2 | OLED 1 layout: 0=DOUBLE 1=SINGLE 2=WIDE 3=TRIPLE |
-| `s2_layout` | 3 | OLED 2 layout |
-| `s1a` | 4 (RPM) | OLED 1 primary sensor ID |
+| `s2_layout` | 2 | OLED 2 layout |
+| `s1a` | 0 (EGT) | OLED 1 primary sensor ID |
 | `s1b` | 5 (TRQ) | OLED 1 secondary sensor ID |
-| `s1c` | 0 (EGT) | OLED 1 tertiary sensor ID (TRIPLE panel C) |
-| `s2a` | 2 (BST) | OLED 2 primary sensor ID |
-| `s2b` | 3 (IAT) | OLED 2 secondary sensor ID |
-| `s2c` | 1 (OILT) | OLED 2 tertiary sensor ID |
+| `s1c` | 0 (EGT) | OLED 1 tertiary sensor ID (TRIPLE panel C / WIDE alt) |
+| `s2a` | 1 (OILT) | OLED 2 primary sensor ID |
+| `s2b` | 4 (RPM) | OLED 2 secondary sensor ID |
+| `s2c` | 6 (OIL%) | OLED 2 tertiary sensor ID |
 | `s1_wide_right` | 0 | WIDE: 0=large panel left, 1=large panel right |
 | `s2_wide_right` | 0 | WIDE: same for OLED 2 |
 | `show_bar` | 1 | 1=show 3px threshold bar, 0=hide |
@@ -353,8 +455,11 @@ disp boost_bar 1        # display boost in bar instead of PSI
 | `oillvl_danger` | 10 | Oil level danger % (danger when **below** this) |
 | `oilprs_warn_psi` | 15.0 | Oil pressure warn PSI (warn when **below** this) |
 | `oilprs_danger_psi` | 7.0 | Oil pressure danger PSI (danger when **below** this) |
-| `oil_pressure_low_psi` | 10.0 | Low oil pressure MIL light trigger PSI |
-| `coolant_high_c` | 105 | High coolant temp MIL light trigger °C |
+| `oil_pressure_low_psi` | 10.0 | Low oil pressure MIL + oil_low pixel trigger PSI |
+| `coolant_high_c` | 105 | Coolant warn threshold °C — MIL trigger + NeoPixel orange |
+| `coolant_danger_c` | 115 | Coolant danger threshold °C — NeoPixel red |
+| `neopixel_count` | 8 | Number of LEDs in NeoPixel strip |
+| `neopixel_brightness` | 128 | NeoPixel brightness 0-255 |
 
 ---
 
@@ -370,10 +475,10 @@ Change via `feat <flag> <1|0>` then `reboot`.
 | `feat_vss` | 1 | VSS speed capture via PCNT on GPIO 35 |
 | `feat_oil_lt` | 1 | Oil Level/Temp sensor pulse decode on GPIO 36 |
 | `feat_egt` | 1 | MAX6675 EGT thermocouple via SPI |
-| `feat_oil_pressure` | 1 | 0–5V oil pressure ADC on GPIO 34 |
-| `feat_cantx_kombi1` | 1 | Transmit Kombi1 0x320 speed to ECU |
-| `feat_cantx_kombi2` | 1 | Transmit Kombi2 0x420 temps to ECU |
-| `feat_ambient_temp` | 1 | Use IAT as outside temp in Kombi2 |
+| `feat_oil_pressure` | 0 | 0–5V oil pressure ADC on GPIO 34 |
+| `feat_cantx_kombi1` | 0 | Transmit Kombi1 0x320 speed to ECU |
+| `feat_cantx_kombi2` | 0 | Transmit Kombi2 0x420 temps to ECU |
+| `feat_ambient_temp` | 0 | Use IAT as outside temp in Kombi2 |
 
 ### CAN RX frame flags
 
@@ -384,10 +489,10 @@ the TWAI driver is not started at all.
 | Flag | Default | Frame | Description |
 |---|---|---|---|
 | `feat_can_rpm` | 1 | 0x280 Motor1 | RPM + engine load |
-| `feat_can_temps` | 1 | 0x288 Motor2 | Coolant temp + IAT |
-| `feat_can_boost` | 1 | 0x290 | MAP / boost kPa — **disable if absent on your ECU** |
-| `feat_can_mil` | 1 | 0x540 | MIL lamp + cruise active flags |
-| `feat_can_torque` | 1 | 0x480/0x488 | Engine max torque + actual/desired torque |
+| `feat_can_temps` | 1 | 0x288 Motor2 | Coolant temp |
+| `feat_can_boost` | 0 | 0x290 | MAP / boost kPa — **opt-in, verify on your ECU first** |
+| `feat_can_preheat` | 0 | 0x380 Motor3 | Outside air temp (→ `iat_c`) + glow plug preheat signal — **opt-in, verify 0x380 on your ECU** |
+| `feat_can_torque` | 1 | 0x480/0x488 | Engine max torque + actual/desired torque + MIL + cruise + glow |
 
 **Cascade rules — automatically enforced at runtime:**
 - `feat_vss = 0` → `feat_cantx_kombi1` forced off (no speed to send)
@@ -409,7 +514,7 @@ Re-enable each flag once the relevant subsystem is confirmed with a sniffer.
 
 ### 1. CAN sniffer (do this first)
 Connect ELM327 + SavvyCAN at 500 kbps. Confirm frame IDs 0x280, 0x288,
-0x290, 0x540 match expected byte layouts. Confirm ECU accepts 0x320 Kombi1
+0x290, 0x480 match expected byte layouts. Confirm ECU accepts 0x320 Kombi1
 without logging a fault (check with VCDS or similar after 10 minutes running).
 
 ### 2. Oil Level/Temp sensor
@@ -466,7 +571,7 @@ Type `crash` in the CLI to reprint it at any time.
 ```
 Core 0 (data acquisition)       Core 1 (outputs + UI)
 ────────────────────────        ──────────────────────────
-task_can     10ms  ──┐          task_gauges   20ms
+task_can     10ms  ──┐          task_outputs  20ms
 task_cantx   20ms  ──┤          task_display  50ms
 task_sensors 50ms  ──┼────────► task_lights   20ms
 task_pmm     ISR   ──┤          task_cli      20ms (idle)
@@ -490,8 +595,8 @@ ESPDASH/
         ├── task_cantx     TWAI TX — Kombi1/2 speed + temp to ECU
         ├── task_sensors   MAX6675 EGT, oil pressure ADC, VSS PCNT
         ├── task_pmm       Oil Level/Temp sensor pulse decoder
-        ├── task_gauges    Trigger modules (coolant/oil), tach LEDC
+        ├── task_outputs   L293D 4-channel generic output driver + tach LEDC
         ├── task_display   Dual SSD1306 OLED — 4 layouts, 8 sensors, live config
-        ├── task_lights    MIL + cruise PC817 optocoupler control
-        └── task_cli       Serial CLI — show/cal/disp/feat/tasks/crash/reboot
+        ├── task_lights    NeoPixel WS2812B — per-pixel function assignment + blink patterns
+        └── task_cli       Serial CLI — show/cal/disp/feat/out/neo/sim/tasks/crash/reboot
 ```

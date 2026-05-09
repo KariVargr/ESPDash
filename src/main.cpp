@@ -7,7 +7,7 @@
 #include "tasks/task_cantx.h"
 #include "tasks/task_sensors.h"
 #include "tasks/task_pmm.h"
-#include "tasks/task_gauges.h"
+#include "tasks/task_outputs.h"
 #include "tasks/task_display.h"
 #include "tasks/task_lights.h"
 #include "tasks/task_cli.h"
@@ -88,9 +88,9 @@ void setup() {
     //  Core 1 — output tasks
     // --------------------------------------------------------
     xTaskCreatePinnedToCore(
-        taskGauges,       "task_gauges",
-        STACK_GAUGES,     nullptr,
-        PRIORITY_GAUGES,  nullptr,
+        taskOutputs,        "task_outputs",
+        STACK_OUTPUTS,      nullptr,
+        PRIORITY_OUTPUTS,   nullptr,
         1
     );
 

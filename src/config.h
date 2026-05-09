@@ -6,9 +6,9 @@
 //  STRAPPING PINS — do not drive at boot:
 //    GPIO  0 — boot mode    (LOW = flash mode)
 //    GPIO  2 — onboard LED  (must be LOW at boot)
-//    GPIO  5 — VSPI CS      (must be HIGH at boot) ← was CAN TX, moved
+//    GPIO  5 — VSPI CS      (must be HIGH at boot)
 //    GPIO 12 — flash voltage (must be LOW at boot)
-//    GPIO 15 — UART log     (must be HIGH at boot) ← was cruise, moved
+//    GPIO 15 — UART log     (must be HIGH at boot)
 //
 //  INPUT-ONLY pins (no internal pull-up, no output):
 //    GPIO 34, 35, 36, 39
@@ -34,29 +34,57 @@
 #define CAN_BYTE_RPM_LO         3       // RPM word low byte
 #define CAN_BYTE_LOAD           4       // engine load byte
 
-// Motor2 0x288 — coolant + IAT temps (20ms)
+// Motor2 0x288 — coolant temp only (20ms)
 //   VAG xcdUMRT encoding: raw = (°C × 0.75) + 48  →  °C = (raw − 48) / 0.75
+//   Byte 2 = status flags (S_GRA/S_OBDII/S_NB/etc.) — NOT temperature
 #define CAN_ID_TEMPS            0x288
-#define CAN_BYTE_COOLANT        1       // coolant temp (VAG encoded)
-#define CAN_BYTE_IAT            2       // intake air temp (VAG encoded)
+#define CAN_BYTE_COOLANT        1       // T_WTF_MO2: coolant temp (VAG encoded)
 
 // MAP / boost 0x290 (20ms)
 #define CAN_ID_BOOST            0x290
 #define CAN_BYTE_MAP            2       // MAP raw byte; multiply by CAN_BOOST_MULTIPLIER
 #define CAN_BOOST_MULTIPLIER    2       // raw × 2 = absolute kPa (verify with sniffer — some variants use 1)
 
-// MIL + cruise status 0x540
-#define CAN_ID_MIL_FLAGS        0x540
-#define CAN_BYTE_FLAGS          0       // status byte
-#define CAN_BIT_MIL             0x01    // bit 0: MIL lamp request
-#define CAN_BIT_CRUISE          0x02    // bit 1: cruise control active
+// Motor3 0x380 — engine status + glow plug preheat signal
+//   Byte 0 bit 0: VGL_B (Vorglühmeldung) — glow plug preheat NEEDED/active (RCOS gsmGLUEH)
+//   Byte 0 bit 6: S_MSG_G — ECU locked (inverted: 1=locked)
+//   Byte 1: T_AUS — outside air temperature 0–0xFE, 0xFF=sensor fault (RCOS anmLTF)
+#define CAN_ID_MOTOR3           0x380
+#define CAN_BYTE_PREHEAT        0
+#define CAN_BIT_PREHEAT         0x01    // bit 0: VGL_B — glow plug preheat needed
+#define CAN_BYTE_T_AUS          1       // T_AUS: outside air temp (VAG encoded, RCOS anmLTF)
 
-// Motor5 MUX frame 0x480 — multiplexed engine data
+// Motor5 MUX frame 0x480 — multiplexed engine data + status bits
 #define CAN_ID_MOTOR5           0x480
-#define CAN_BYTE_MUX_COD        0       // MUX selector byte
-#define CAN_BYTE_MUX_INFO       1       // MUX payload byte
-#define CAN_MUX_COD_MAXNM       0x00    // MUX_COD value for mrwMDmax (engine max torque)
-#define CAN_MUX_MAXNM_SCALE     10      // MUX_INFO × 10 = Nm  (mrwMDmax / 10 sent)
+// Byte 0: MUX packed field — bits[1:0] = MUX_CODE, bits[7:2] = MUX_INFO (6-bit value)
+//   MUX cycles every mrwMULANZ×20ms through codes 00-11:
+//   00 = mrwMDmax  : max torque / 10 [Nm]
+//   01 = mrwNMDmax : RPM at max torque / 100 [min-1]
+//   10 = mrwTabTyp : engine type flags
+//   11 = mrwReserv : reserved
+#define CAN_BYTE_MUX            0
+#define CAN_MUX_CODE_MASK       0x03    // lower 2 bits = MUX code
+#define CAN_MUX_INFO_SHIFT      2       // shift right 2 → 6-bit MUX info
+#define CAN_MUX_COD_MAXNM       0x00    // MUX code 00 = max torque
+#define CAN_MUX_MAXNM_SCALE     10      // info × 10 = Nm
+// Byte 1 lamp status — present in all Motor5 frames, independent of MUX code
+//   Bit 0 (0x01): S_LKL    — charge/alternator lamp
+//   Bit 1 (0x02): S_LGAZ   — glow plug indicator (SYS-O pin state)
+//   Bit 2 (0x04): S_LEGAS  — E-gas lamp (not processed by ECU)
+//   Bit 3 (0x08): S_LOBDII — OBD-II / MIL lamp (MIL-O pin state)
+//   Bit 4 (0x10): S_WCAT   — CAT warning (not processed)
+//   Bit 5 (0x20): S_KLIO   — AC compressor off
+//   Bit 6 (0x40): S_KFK    — map cooling status
+//   Bit 7 (0x80): S_KKL    — AC compressor power reduction
+#define CAN_BYTE_LAMPS          1
+#define CAN_BIT_GLOWPLUG        0x02    // S_LGAZ: glow plug indicator
+#define CAN_BIT_MIL_MOTOR5      0x08    // S_LOBDII: OBD-II MIL lamp
+// Byte 6 status + MIL type — present when DLC >= 7
+//   MIL type: upper nibble (bits 4-7)  0x0=none 0x1=Engine Failure 0x2=Emissions Failure 0x3=Too Fast
+//   Cruise:   bit 2 (0x04) — cruise control active
+#define CAN_BYTE_STATUS6        6
+#define CAN_BIT_CRUISE_M5       0x04    // bit 2: cruise control active
+#define CAN_SHIFT_MIL_TYPE      4       // shift right 4 to get MIL type nibble 0-3
 
 // Motor6 torque frame 0x488 (20ms)
 //   0xFF in either byte = conversion error / invalid reading
@@ -107,12 +135,12 @@
 //                          bits 3-7: free — 0x00
 //    byte 1 [bits  8-15]: T_UTF_gef — filtered outside/ambient temp
 //                          encoding: raw = (uint8_t)((°C * 0.75f) + 48.0f)
-//                          0x00 = not fitted,  0xFF = error
+//                          0x00 and 0xFF both trigger ECU fault — set S_UTF=1 when absent
 //    byte 2 [bits 16-23]: T_UTF_ugf — unfiltered outside temp (not processed by ECU)
 //                          send same value as byte 1
 //    byte 3 [bits 24-31]: T_OTF_KO2 — oil temperature
 //                          encoding: same formula as byte 1
-//                          0x00 = not fitted,  0xFF = error
+//                          0x00 and 0xFF both trigger ECU fault — set S_OTF=1 when absent
 //    byte 4 [bits 32-39]: T_WTF — coolant temp (optional, we send 0x00 = not fitted)
 //    bytes 5-7:            Klemme_58d, Klemme_58s, free — 0x00
 #define CAN_TX_KOMBI2           0x420
@@ -163,26 +191,68 @@
 #define PIN_MAX6675_CS      5
 
 // ------------------------------------------------------------
-//  Outputs — Gauges
+//  Tach output — GPIO 23 via NPN level-shift → 5V square wave
 // ------------------------------------------------------------
-#define PIN_TACH_PWM        25          // NPN base → 5V tach signal
-#define PIN_COOLANT_GAUGE   33          // Trigger switch drive module
-#define PIN_OIL_GAUGE       32          // Trigger switch drive module
-
-// LEDC channel for tach square wave
+#define PIN_TACH_PWM        23          // GPIO 25 (DAC1) freed for future analog use
 #define TACH_LEDC_CHANNEL   0
 #define TACH_LEDC_TIMER     0
 #define TACH_LEDC_RES_BITS  10          // 10-bit resolution
 
-// Tach: 3 pulses per rev confirmed for this build
-// Adjust if needle reads high/low — try 2 or 4 if needed
+// ------------------------------------------------------------
+//  L293D Generic Output Channels
+//  4 channels — any mix of gauges (PWM) and lights (on/off).
+//  Assigned per-channel via CLI:  out ch1 <func_id>
+//  Changes take effect immediately and persist to NVS.
+//
+//  L293D inverted drive (VCC2 = 12V):
+//    duty = 0         → IN=LOW  → output=GND  → load ON  / gauge max
+//    duty = CH_DUTY_MAX → IN=HIGH → output=12V  → load OFF / gauge min
+// ------------------------------------------------------------
+#define PIN_CH1             33          // L293D in1 → out1 → cluster
+#define PIN_CH2             32          // L293D in2 → out2 → cluster
+#define PIN_CH3             14          // L293D in3 → out3 → cluster
+#define PIN_CH4             13          // L293D in4 → out4 → cluster
+
+#define CH1_LEDC_CHANNEL    1
+#define CH2_LEDC_CHANNEL    2
+#define CH3_LEDC_CHANNEL    3
+#define CH4_LEDC_CHANNEL    4
+#define CH_FREQ_HZ          490
+#define CH_RES_BITS         10
+#define CH_DUTY_MAX         1023        // (1 << CH_RES_BITS) - 1
+
+// Channel function IDs — stored in NVS fields ch1_func .. ch4_func
+// Default: CH1=coolant, CH2=oil_press, CH3=mil, CH4=cruise
+#define CH_FUNC_NONE        0           // disabled — channel held off
+#define CH_FUNC_COOLANT     1           // PWM gauge: coolant temp °C
+#define CH_FUNC_OIL_PRESS   2           // PWM gauge: oil pressure PSI
+#define CH_FUNC_MIL         3           // light: MIL warning blink (1 Hz / 4 Hz on CAN err)
+#define CH_FUNC_CRUISE      4           // light: cruise control active (solid)
+#define CH_FUNC_GLOW        5           // light: glow plug dash indicator (solid)
+#define CH_FUNC_PREHEAT     6           // light: glow preheat needed (solid)
+#define CH_FUNC_OIL_LEVEL   7           // PWM gauge: oil level %
+#define CH_FUNC_BOOST       8           // PWM gauge: manifold boost pressure
+#define CH_FUNC_COUNT       9           // sentinel — number of valid IDs
 
 // ------------------------------------------------------------
-//  Outputs — Indicator Lights (PC817 optocoupler, active HIGH)
-//  Cruise moved from GPIO 15 (strapping pin) to GPIO 13 (safe)
+//  NeoPixel LED strip — WS2812B (independent of L293D channels)
+//  GPIO 4: free output, no strapping concerns.
+//  Each pixel has an independently assigned function (NEO_FUNC_*).
+//  Assign via CLI:  neo px<0-7> <func_id>
 // ------------------------------------------------------------
-#define PIN_MIL_LIGHT       14
-#define PIN_CRUISE_LIGHT    13
+#define PIN_NEOPIXEL        4
+#define NEO_MAX_PIXELS      8           // max pixels in assignable pool
+
+// Pixel function IDs — stored per-pixel in CalConfig.neo_px_func[]
+#define NEO_FUNC_NONE       0           // pixel off
+#define NEO_FUNC_MIL        1           // MIL — blink pattern varies by mil_type
+#define NEO_FUNC_CRUISE     2           // cruise control active — green solid
+#define NEO_FUNC_GLOW       3           // glow plug dash indicator — amber solid
+#define NEO_FUNC_PREHEAT    4           // glow preheat needed (VGL_B) — blue solid
+#define NEO_FUNC_COOLANT    5           // coolant over-temp — orange=warn, red=danger
+#define NEO_FUNC_OIL_LOW    6           // oil pressure low — red 4 Hz blink
+#define NEO_FUNC_CAN_ERR    7           // CAN bus error — white fast blink
+#define NEO_FUNC_COUNT      8           // sentinel
 
 // ------------------------------------------------------------
 //  ADC Inputs (ADC1 only — ADC2 conflicts with WiFi)
@@ -250,8 +320,8 @@
 #define PRIORITY_CANTX      5
 #define PRIORITY_SENSORS    3
 #define PRIORITY_PMM        6           // highest — microsecond timing critical
-#define PRIORITY_LIGHTS     3
-#define PRIORITY_GAUGES     4
+#define PRIORITY_LIGHTS     3           // NeoPixel strip
+#define PRIORITY_OUTPUTS    4           // L293D channels + tach
 #define PRIORITY_DISPLAY    2
 #define PRIORITY_CLI        1           // lowest — diagnostic only, never starves tasks
 
@@ -259,8 +329,8 @@
 #define STACK_CANTX         2048
 #define STACK_SENSORS       3072
 #define STACK_PMM           2048        // ISR does heavy lifting, task is lightweight
-#define STACK_LIGHTS        2048
-#define STACK_GAUGES        3072
+#define STACK_LIGHTS        2048        // NeoPixel strip
+#define STACK_OUTPUTS       3072        // L293D channels + tach
 #define STACK_DISPLAY       8192        // larger: Adafruit GFX uses heap
 #define STACK_CLI           4096        // printf + Preferences + task list
 
@@ -280,7 +350,7 @@
 // task_cantx:   10ms loop   → feeds every 10ms
 // task_sensors: 50ms loop   → feeds every 50ms
 // task_pmm:     1.5s notify timeout → feeds every ~1.5s (within 5s window)
-// task_gauges:  20ms loop   → feeds every 20ms
+// task_outputs: 20ms loop   → feeds every 20ms
 // task_display: 50ms loop   → feeds every 50ms
 // task_lights:  20ms loop   → feeds every 20ms
 

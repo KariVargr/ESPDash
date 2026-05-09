@@ -15,10 +15,10 @@
 //
 //  Frames parsed — byte positions defined in config.h:
 //    CAN_ID_RPM_LOAD  0x280  Motor1  — RPM, load
-//    CAN_ID_TEMPS     0x288  Motor2  — coolant, IAT (VAG encoded)
+//    CAN_ID_TEMPS     0x288  Motor2  — coolant temp (VAG encoded)
 //    CAN_ID_BOOST     0x290          — MAP kPa
-//    CAN_ID_MIL_FLAGS 0x540          — MIL, cruise flags
-//    CAN_ID_MOTOR5    0x480  Motor5  — MUX: engine max torque (once at boot)
+//    CAN_ID_MOTOR3    0x380  Motor3  — outside air temp (T_AUS) + glow preheat
+//    CAN_ID_MOTOR5    0x480  Motor5  — MIL, cruise, glow lamp + MUX torque
 //    CAN_ID_MOTOR6    0x488  Motor6  — desired / actual torque
 //
 //  NOT parsed here:
@@ -33,8 +33,8 @@ static uint8_t framesReceived = 0;
 #define FRAME_RPM     (1 << 0)
 #define FRAME_TEMPS   (1 << 1)
 #define FRAME_BOOST   (1 << 2)
-#define FRAME_FLAGS   (1 << 3)
-#define FRAME_TORQUE  (1 << 4)
+#define FRAME_TORQUE  (1 << 3)
+#define FRAME_PREHEAT (1 << 4)
 #define ALL_FRAMES    0x1F
 
 // Engine max torque — read once from Motor5 MUX frame, then used for Nm scaling.
@@ -91,9 +91,8 @@ static void parseFrame(const twai_message_t& msg) {
 
         case CAN_ID_TEMPS:
             if (!rxEnabled[1]) break;
-            if (msg.data_length_code < (CAN_BYTE_IAT + 1)) break;
+            if (msg.data_length_code < (CAN_BYTE_COOLANT + 1)) break;
             g_can_data.coolant_temp_c = (uint8_t)vagTempDecode(d[CAN_BYTE_COOLANT]);
-            g_can_data.iat_c          = (uint8_t)vagTempDecode(d[CAN_BYTE_IAT]);
             framesReceived |= FRAME_TEMPS;
             break;
 
@@ -104,25 +103,40 @@ static void parseFrame(const twai_message_t& msg) {
             framesReceived |= FRAME_BOOST;
             break;
 
-        case CAN_ID_MIL_FLAGS:
-            if (!rxEnabled[3]) break;
-            if (msg.data_length_code < (CAN_BYTE_FLAGS + 1)) break;
-            g_can_data.mil_on    = (d[CAN_BYTE_FLAGS] & CAN_BIT_MIL)   != 0;
-            g_can_data.cruise_on = (d[CAN_BYTE_FLAGS] & CAN_BIT_CRUISE) != 0;
-            framesReceived |= FRAME_FLAGS;
+        case CAN_ID_MOTOR3:
+            if (!rxEnabled[4]) break;
+            if (msg.data_length_code < (CAN_BYTE_PREHEAT + 1)) break;
+            g_can_data.preheat_on = (d[CAN_BYTE_PREHEAT] & CAN_BIT_PREHEAT) != 0;
+            if (msg.data_length_code > CAN_BYTE_T_AUS)
+                g_can_data.iat_c = vagTempDecode(d[CAN_BYTE_T_AUS]);
+            framesReceived |= FRAME_PREHEAT;
             break;
 
         case CAN_ID_MOTOR5:
         case CAN_ID_MOTOR6:
-            if (!rxEnabled[4]) break;
+            if (!rxEnabled[3]) break;
             if (msg.identifier == CAN_ID_MOTOR5) {
-                if (msg.data_length_code < (CAN_BYTE_MUX_INFO + 1)) break;
-                if (d[CAN_BYTE_MUX_COD] == CAN_MUX_COD_MAXNM && !gotMaxNm &&
-                    d[CAN_BYTE_MUX_INFO] != 0x00) {
-                    engineMaxNm           = (uint16_t)d[CAN_BYTE_MUX_INFO] * CAN_MUX_MAXNM_SCALE;
-                    gotMaxNm              = true;
-                    g_can_data.torque_max_nm = engineMaxNm;
-                    Serial.printf("[CAN] Engine max torque: %u Nm\n", engineMaxNm);
+                if (msg.data_length_code < 1) break;
+                // Byte 0: MUX packed — bits[1:0]=code, bits[7:2]=info
+                {
+                    uint8_t muxCode = d[CAN_BYTE_MUX] & CAN_MUX_CODE_MASK;
+                    uint8_t muxInfo = d[CAN_BYTE_MUX] >> CAN_MUX_INFO_SHIFT;
+                    if (muxCode == CAN_MUX_COD_MAXNM && !gotMaxNm && muxInfo != 0x00) {
+                        engineMaxNm              = (uint16_t)muxInfo * CAN_MUX_MAXNM_SCALE;
+                        gotMaxNm                 = true;
+                        g_can_data.torque_max_nm = engineMaxNm;
+                        Serial.printf("[CAN] Engine max torque: %u Nm\n", engineMaxNm);
+                    }
+                }
+                // Byte 1: lamp status (S_LGAZ, S_LOBDII, etc.)
+                if (msg.data_length_code > CAN_BYTE_LAMPS) {
+                    g_can_data.glow_plug_on = (d[CAN_BYTE_LAMPS] & CAN_BIT_GLOWPLUG)   != 0;
+                    g_can_data.mil_on       = (d[CAN_BYTE_LAMPS] & CAN_BIT_MIL_MOTOR5) != 0;
+                }
+                // Byte 6: S_GRA cruise lamp + S_MOTOR_TEXT MIL type
+                if (msg.data_length_code > CAN_BYTE_STATUS6) {
+                    g_can_data.cruise_on = (d[CAN_BYTE_STATUS6] & CAN_BIT_CRUISE_M5)      != 0;
+                    g_can_data.mil_type  = (d[CAN_BYTE_STATUS6] >> CAN_SHIFT_MIL_TYPE) & 0x0F;
                 }
             } else {
                 if (msg.data_length_code < (CAN_BYTE_TORQUE_ACTUAL + 1)) break;
@@ -153,8 +167,8 @@ void taskCAN(void* pvParameters) {
         rxEnabled[0] = cfg.feat_can_rpm;
         rxEnabled[1] = cfg.feat_can_temps;
         rxEnabled[2] = cfg.feat_can_boost;
-        rxEnabled[3] = cfg.feat_can_mil;
-        rxEnabled[4] = cfg.feat_can_torque;
+        rxEnabled[3] = cfg.feat_can_torque;
+        rxEnabled[4] = cfg.feat_can_preheat;
 
         bool anyRx = rxEnabled[0] || rxEnabled[1] || rxEnabled[2]
                   || rxEnabled[3] || rxEnabled[4];

@@ -17,7 +17,7 @@
 //  Vehicle speed — 4PPM VSS pulse via ESP32 PCNT unit 0 on GPIO 35
 //
 //  RPM is NOT read here — it comes from CAN 0x280 in task_can.
-//  Tach OUTPUT (3 pulses/rev square wave) is in task_gauges via LEDC.
+//  Tach OUTPUT (3 pulses/rev square wave) is in task_outputs via LEDC.
 //
 //  Pushes updated DashData to dashDataQueue every 50ms.
 // ============================================================
