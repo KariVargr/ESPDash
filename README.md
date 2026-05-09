@@ -16,7 +16,9 @@ as a Kombi (instrument cluster) replacement.
 | OLED 1 | 0.91" 128×32 SSD1306 I2C | SDA=21, SCL=22 |
 | OLED 2 | 0.91" 128×32 SSD1306 I2C | SDA=26, SCL=27 |
 | EGT sensor | MAX6675 + K-type thermocouple | SCK=18, MISO=19, CS=5 |
-| Oil pressure | 0–5V transducer | ADC1 GPIO 34 (via divider) |
+| ADC ch0 (default: oil pressure) | 0–5V transducer | ADC1 GPIO 34 (via divider) |
+| ADC ch1 (default: boost) | 0–5V transducer | ADC1 GPIO 32 |
+| ADC ch2/3 (unassigned) | any 0–3.3V or divided sensor | ADC1 GPIO 39 / 33 |
 | VSS speed | 4PPM pulse sensor | PCNT GPIO 35 (via divider) |
 | Oil level/temp | 12V pulse sensor (Oil Level/Temp) | GPIO 36 (via divider + zener) |
 | Tach gauge | Air-core, 5V square wave | LEDC GPIO 23 → NPN |
@@ -35,7 +37,12 @@ All analog/digital inputs from 12V or 5V sources must be conditioned to
 3.3V before connecting to any ESP32 GPIO pin. Exceeding 3.3V will damage
 the ESP32 permanently.
 
-### Oil Pressure ADC — GPIO 34 (0–5V transducer)
+### ADC ch0 — GPIO 34 (default: oil pressure, 0–5V transducer)
+
+GPIO 34 is the default pin for ADC ch0 (ADC_FUNC_OIL_PRESS). If your 0–5V sensor
+outputs more than 3.3V it needs a resistor divider. The `adc ch0 max` value accounts
+for the divider — set it to the engineering-unit value your sensor outputs at the
+actual 3.3V ADC rail voltage, not at its nominal 5V max.
 
 ```
 Sensor OUT (0–5V) ──┬── 10kΩ ──── GPIO 34
@@ -48,6 +55,9 @@ Sensor OUT (0–5V) ──┬── 10kΩ ──── GPIO 34
 | 100 PSI (max) | 5.0V | 3.33V | ✓ |
 
 Formula: Vout = 5.0 × (20 / 30) = 3.33V ✓
+
+For direct 0–3.3V sensors (GPIO 32, 33, 39): no divider needed — set `adc ch<n> max`
+to the sensor's full-scale engineering value.
 
 ---
 
@@ -235,6 +245,62 @@ Alert thresholds that drive pixel color changes:
 
 ---
 
+## ADC Input Channels
+
+Four generic ADC1 input channels, each independently configurable for pin, function,
+and engineering-unit range. All channels disabled by default — enable via `adc ch<n> on`.
+No reboot required; changes take effect within the next 50ms sensor loop.
+
+### Channel defaults
+
+| ch | GPIO | Default function | Default range | State |
+|---|---|---|---|---|
+| 0 | 34 | OIL_PRESS | 0–100 PSI | off |
+| 1 | 32 | BOOST | 0–35 PSI | off |
+| 2 | 39 | NONE | 0–100 | off |
+| 3 | 33 | NONE | 0–100 | off |
+
+Valid ADC1 GPIO pins: **32, 33, 34, 35, 36, 39** (34/35/36/39 are input-only).
+Do not use ADC2 (GPIO 0,2,4,12-15,25-27) — conflicts with WiFi even when idle.
+
+### Function IDs
+
+| ID | Name | DashData field written |
+|---|---|---|
+| 0 | NONE | — (channel skip) |
+| 1 | OIL_PRESS | `oil_pressure_psi` |
+| 2 | BOOST | `boost_psi` |
+| 3 | FUEL_PRESS | `fuel_pressure_psi` |
+| 4 | FUEL_LEVEL | `fuel_level_pct` |
+
+### Scaling
+
+Each channel linearly maps ADC counts to engineering units:
+- `adc_min` = value at 0 ADC counts (0V sensor output after any divider)
+- `adc_max` = value at 4095 ADC counts (3.3V ADC rail)
+
+For a 0–5V sensor through a 10k/20k divider: 5V → 3.33V at ADC pin. Set
+`adc ch0 max 100` if your sensor is a 0–5V / 0–100 PSI transducer.
+The divider is already absorbed — the code only sees what arrives at the GPIO.
+
+### CLI
+
+```
+adc                    → list all 4 channels (pin, func, range, state)
+adc ch0 on             → enable ch0 (takes effect next 50ms cycle)
+adc ch0 off            → disable ch0
+adc ch0 func 1         → assign OIL_PRESS function
+adc ch0 pin 34         → set GPIO 34 (must be valid ADC1 pin)
+adc ch0 min 0          → engineering value at 0V ADC input
+adc ch0 max 100        → engineering value at 3.3V ADC input
+adc ch1 func 2         → assign ch1 to BOOST
+adc ch1 max 35         → 0–35 PSI boost sensor
+```
+
+All changes persist to NVS immediately.
+
+---
+
 ## Strapping Pins — Do Not Use
 
 These GPIOs are sampled by the ESP32 bootrom and must not be driven by
@@ -392,6 +458,8 @@ Connect via `pio device monitor`. Type `help` for the full command list.
 | `out ch<1-4> <0-8>` | Assign a channel to a function — takes effect immediately |
 | `neo` | List NeoPixel pixel function assignments |
 | `neo px<0-7> <0-7>` | Assign a pixel to a function — takes effect immediately |
+| `adc` | List ADC input channel config (pin, func, range, state) |
+| `adc ch<0-3> <sub> <val>` | Set pin / func / min / max / on / off — saves to NVS immediately |
 | `sim` | Show simulation mode status and injected values |
 | `sim on / sim off` | Enable/disable simulation mode (bypasses hardware) |
 | `sim demo` | Load a running-engine test scenario |
@@ -475,10 +543,12 @@ Change via `feat <flag> <1|0>` then `reboot`.
 | `feat_vss` | 1 | VSS speed capture via PCNT on GPIO 35 |
 | `feat_oil_lt` | 1 | Oil Level/Temp sensor pulse decode on GPIO 36 |
 | `feat_egt` | 1 | MAX6675 EGT thermocouple via SPI |
-| `feat_oil_pressure` | 0 | 0–5V oil pressure ADC on GPIO 34 |
 | `feat_cantx_kombi1` | 0 | Transmit Kombi1 0x320 speed to ECU |
 | `feat_cantx_kombi2` | 0 | Transmit Kombi2 0x420 temps to ECU |
 | `feat_ambient_temp` | 0 | Use IAT as outside temp in Kombi2 |
+
+ADC input channels (oil pressure, boost, fuel pressure, fuel level) are not feature flags —
+they are configured and enabled individually via the `adc` command. See **ADC Input Channels** above.
 
 ### CAN RX frame flags
 
@@ -529,9 +599,12 @@ With engine at known oil temperature (use an IR thermometer on the sump):
 - Engine cold: note needle position, adjust `coolant_min_c` via `cal`
 - Engine at operating temp with known reference: adjust `coolant_max_c`
 
-### 4. Oil pressure gauge
-- With mechanical gauge in parallel at idle and 3000 RPM
-- Adjust `oil_psi_max` via `cal` if displayed reading differs from reference
+### 4. ADC channels (oil pressure, boost, fuel)
+- Enable the relevant channel: `adc ch0 on` (oil pressure), `adc ch1 on` (boost)
+- With a reference gauge in parallel at idle and load
+- If reading reads high/low, adjust `adc ch0 max <val>` — this is the engineering-unit value
+  at 3.3V ADC input (absorbs any voltage divider)
+- `oil_psi_max` (via `cal`) sets the L293D oil gauge full-deflection scale — set to match `adc ch0 max`
 
 ### 5. Tach
 - At idle, measure NPN collector frequency with multimeter in Hz mode
@@ -593,10 +666,10 @@ ESPDASH/
     └── tasks/
         ├── task_can       TWAI RX — EDC15P+ frame parser
         ├── task_cantx     TWAI TX — Kombi1/2 speed + temp to ECU
-        ├── task_sensors   MAX6675 EGT, oil pressure ADC, VSS PCNT
+        ├── task_sensors   MAX6675 EGT, 4-channel configurable ADC inputs, VSS PCNT
         ├── task_pmm       Oil Level/Temp sensor pulse decoder
         ├── task_outputs   L293D 4-channel generic output driver + tach LEDC
         ├── task_display   Dual SSD1306 OLED — 4 layouts, 8 sensors, live config
         ├── task_lights    NeoPixel WS2812B — per-pixel function assignment + blink patterns
-        └── task_cli       Serial CLI — show/cal/disp/feat/out/neo/sim/tasks/crash/reboot
+        └── task_cli       Serial CLI — show/cal/disp/feat/out/neo/adc/sim/tasks/crash/reboot
 ```

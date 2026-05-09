@@ -92,23 +92,18 @@ static uint16_t calcSpeedKMH(int16_t pulses, uint32_t intervalMs) {
     return (uint16_t)(mps * 3.6f);
 }
 
-// ── ADC oil pressure ─────────────────────────────────────────
-// 0-5V transducer scaled to 0-3.3V via 10k/20k divider on ADC1.
-// ADC2 is NOT used — it conflicts with WiFi/BT even when idle.
-// Average 16 samples to smooth ADC nonlinearity near the rails.
+// ── ADC input channels ────────────────────────────────────────
+// Generic 4-channel ADC read. ADC2 is NOT used — conflicts with WiFi.
+// Returns 0.0-1.0 fraction of full-scale (4095 counts = 3.3V ADC input).
+// 16-sample average smooths ADC nonlinearity near the rails.
 
-static float readOilPressurePSI() {
+static float readADCFraction(uint8_t pin) {
     uint32_t sum = 0;
     for (int i = 0; i < 16; i++) {
-        sum += analogRead(PIN_OIL_PRESSURE_ADC);
+        sum += analogRead(pin);
         delayMicroseconds(50);
     }
-    float counts     = sum / 16.0f;
-    float adcVolts   = (counts / ADC_MAX_COUNTS) * ADC_VREF;
-    float sensorVolts = adcVolts / VDIV_RATIO;          // undo divider
-    float psi        = (sensorVolts / OIL_PRESSURE_MAX_VOLTS)
-                       * OIL_PRESSURE_MAX_PSI;
-    return constrain(psi, 0.0f, OIL_PRESSURE_MAX_PSI);
+    return (sum / 16.0f) / ADC_MAX_COUNTS;
 }
 
 // ── Task entry point ─────────────────────────────────────────
@@ -129,13 +124,18 @@ void taskSensors(void* pvParameters) {
     } else {
         Serial.println("[SENSORS] VSS disabled (feat_vss=false)");
     }
-    if (!cfg.feat_egt)          Serial.println("[SENSORS] EGT disabled (feat_egt=false)");
-    if (!cfg.feat_oil_pressure) Serial.println("[SENSORS] Oil pressure disabled (feat_oil_pressure=false)");
+    if (!cfg.feat_egt) Serial.println("[SENSORS] EGT disabled (feat_egt=false)");
+    for (int ch = 0; ch < ADC_CH_COUNT; ch++) {
+        if (cfg.feat_adc[ch])
+            Serial.printf("[SENSORS] ADC ch%d GPIO%u func=%u enabled\n",
+                          ch, cfg.adc_pin[ch], cfg.adc_func[ch]);
+    }
     wdtSubscribe();
 
     DashData merged      = {};
     uint32_t lastSpeedMs = millis();
     uint32_t lastEGTMs   = millis();
+    float    egtEma      = 0.0f;
 
     for (;;) {
         uint32_t now = millis();
@@ -162,16 +162,30 @@ void taskSensors(void* pvParameters) {
         // Seed from latest CAN data (both tasks on core 0, no mutex needed)
         merged = g_can_data;
 
-        // ── Oil pressure ADC — every loop (50ms) ────────────
-        if (cfg.feat_oil_pressure) {
-            merged.oil_pressure_psi = readOilPressurePSI();
-        } else {
-            merged.oil_pressure_psi = 0.0f;
+        // ── ADC channels — every loop (50ms) ────────────────
+        for (int ch = 0; ch < ADC_CH_COUNT; ch++) {
+            if (!cfg.feat_adc[ch] || cfg.adc_func[ch] == ADC_FUNC_NONE) continue;
+            float frac = readADCFraction(cfg.adc_pin[ch]);
+            float lo   = cfg.adc_min[ch] < cfg.adc_max[ch] ? cfg.adc_min[ch] : cfg.adc_max[ch];
+            float hi   = cfg.adc_min[ch] < cfg.adc_max[ch] ? cfg.adc_max[ch] : cfg.adc_min[ch];
+            float val  = constrain(cfg.adc_min[ch] + frac * (cfg.adc_max[ch] - cfg.adc_min[ch]), lo, hi);
+            switch (cfg.adc_func[ch]) {
+                case ADC_FUNC_OIL_PRESS:  merged.oil_pressure_psi  = val; break;
+                case ADC_FUNC_BOOST:      merged.boost_psi          = val; break;
+                case ADC_FUNC_FUEL_PRESS: merged.fuel_pressure_psi  = val; break;
+                case ADC_FUNC_FUEL_LEVEL: merged.fuel_level_pct     = (uint8_t)constrain(val, 0.0f, 100.0f); break;
+            }
         }
 
         // ── EGT — every 200ms (MAX6675 conversion rate) ─────
         if (cfg.feat_egt && now - lastEGTMs >= 200) {
-            merged.egt_celsius = readMAX6675();
+            float raw = readMAX6675();
+            if (raw >= 0.0f) {
+                egtEma = (egtEma == 0.0f) ? raw : (egtEma * 0.8f + raw * 0.2f);
+                merged.egt_celsius = egtEma;
+            } else {
+                merged.egt_celsius = raw;  // -1 = open thermocouple, pass through
+            }
             lastEGTMs = now;
         } else if (!cfg.feat_egt) {
             merged.egt_celsius = -1.0f;   // -1 = not fitted

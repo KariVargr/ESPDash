@@ -256,16 +256,21 @@
 
 // ------------------------------------------------------------
 //  ADC Inputs (ADC1 only — ADC2 conflicts with WiFi)
+//  Valid pins: 32, 33, 34, 35, 36, 39  (34/35/36/39 input-only)
 // ------------------------------------------------------------
-#define PIN_OIL_PRESSURE_ADC    34      // 0–5V sensor via 10k/20k divider
 #define ADC_VREF                3.3f
-#define ADC_MAX_COUNTS          4095    // 12-bit ADC
-#define OIL_PRESSURE_MAX_PSI    100.0f  // sensor range
-#define OIL_PRESSURE_MAX_VOLTS  5.0f    // sensor output at max PSI
+#define ADC_MAX_COUNTS          4095    // 12-bit
 
-// Voltage divider ratio: 20k / (10k + 20k) = 0.6667
-// Inverse to recover original voltage from ADC reading
-#define VDIV_RATIO              (20.0f / 30.0f)
+// 4 generic configurable channels — pin/function/range stored in CalConfig
+#define ADC_CH_COUNT            4
+
+// Channel function IDs (CalConfig.adc_func[ch])
+#define ADC_FUNC_NONE           0
+#define ADC_FUNC_OIL_PRESS      1
+#define ADC_FUNC_BOOST          2
+#define ADC_FUNC_FUEL_PRESS     3
+#define ADC_FUNC_FUEL_LEVEL     4
+#define ADC_FUNC_COUNT          5   // sentinel
 
 // ------------------------------------------------------------
 //  VSS — Vehicle Speed Sensor (4 pulses per meter)

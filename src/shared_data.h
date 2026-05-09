@@ -35,11 +35,14 @@ struct DashData {
     uint16_t  torque_max_nm;    // engine max torque Nm from Motor5 MUX frame
 
     // --- From physical sensors (task_sensors) ---
-    float     oil_pressure_psi; // 0–100 PSI from 0–5V transducer (ADC1)
-    float     egt_celsius;      // exhaust gas temp from MAX6675 (SPI)
-    uint16_t  vss_kmh;          // vehicle speed from 4PPM VSS (PCNT)
-    uint8_t   oil_temp_c;       // oil temp from 12V Oil Level/Temp sensor
-    uint8_t   oil_level;        // oil level from 12V Oil Level/Temp sensor
+    float     oil_pressure_psi;  // PSI from ADC ch assigned ADC_FUNC_OIL_PRESS
+    float     boost_psi;         // PSI from ADC ch assigned ADC_FUNC_BOOST
+    float     fuel_pressure_psi; // PSI from ADC ch assigned ADC_FUNC_FUEL_PRESS
+    uint8_t   fuel_level_pct;    // 0-100% from ADC ch assigned ADC_FUNC_FUEL_LEVEL
+    float     egt_celsius;       // exhaust gas temp from MAX6675 (SPI)
+    uint16_t  vss_kmh;           // vehicle speed from 4PPM VSS (PCNT)
+    uint8_t   oil_temp_c;        // oil temp from 12V Oil Level/Temp sensor
+    uint8_t   oil_level;         // oil level from 12V Oil Level/Temp sensor
 
     // --- Meta ---
     uint32_t  timestamp_ms;     // millis() when struct was last updated

@@ -84,6 +84,8 @@ static void cmdHelp() {
     cliPrintln("│  out ch<1-4> <0-8>     │ assign channel to function, save     │");
     cliPrintln("│  neo                   │ list NeoPixel pixel assignments      │");
     cliPrintln("│  neo px<0-7> <0-7>     │ assign pixel to function, save       │");
+    cliPrintln("│  adc                   │ list ADC input channel config        │");
+    cliPrintln("│  adc ch<0-3> <sub> <v> │ pin/func/min/max/on/off, save        │");
     cliPrintln("├────────────────────────┼──────────────────────────────────────┤");
     cliPrintln("│  sim                   │ show sim status + injected values    │");
     cliPrintln("│  sim on / sim off      │ enable / disable simulation mode     │");
@@ -127,7 +129,10 @@ static void cmdShow() {
     Serial.printf("  Max torque    : %u Nm  (from Motor5 MUX)\n",
                   d.torque_max_nm);
     cliPrintln("── Sensors ─────────────────────────────");
-    Serial.printf("  Oil pressure : %.1f PSI\n", d.oil_pressure_psi);
+    Serial.printf("  Oil pressure : %.1f PSI\n",  d.oil_pressure_psi);
+    Serial.printf("  Boost ADC    : %.1f PSI\n",  d.boost_psi);
+    Serial.printf("  Fuel press   : %.1f PSI\n",  d.fuel_pressure_psi);
+    Serial.printf("  Fuel level   : %u %%\n",     d.fuel_level_pct);
     Serial.printf("  EGT          : %.1f °C\n",  d.egt_celsius < 0 ?
                                                  0.0f : d.egt_celsius);
     if (d.egt_celsius < 0)
@@ -306,7 +311,6 @@ static void cmdFeat() {
     Serial.printf("  feat_vss             = %s  VSS speed capture (PCNT GPIO 35)\n",         yn(cfg.feat_vss));
     Serial.printf("  feat_oil_lt          = %s  Oil Level/Temp sensor (GPIO 36)\n",           yn(cfg.feat_oil_lt));
     Serial.printf("  feat_egt             = %s  EGT thermocouple MAX6675 (SPI)\n",           yn(cfg.feat_egt));
-    Serial.printf("  feat_oil_pressure    = %s  Oil pressure ADC (GPIO 34)\n",               yn(cfg.feat_oil_pressure));
     Serial.printf("  feat_cantx_kombi1    = %s  Kombi1 0x320 speed TX (needs feat_vss)\n",  yn(cfg.feat_cantx_kombi1));
     Serial.printf("  feat_cantx_kombi2    = %s  Kombi2 0x420 temp TX\n",                     yn(cfg.feat_cantx_kombi2));
     Serial.printf("  feat_ambient_temp    = %s  T_AUS (Motor3) as outside temp in Kombi2\n", yn(cfg.feat_ambient_temp));
@@ -343,7 +347,6 @@ static void cmdFeatSet(const char* field, const char* valStr) {
     if      (strcmp(field, "feat_vss")          == 0) calCfg.feat_vss          = val;
     else if (strcmp(field, "feat_oil_lt")       == 0) calCfg.feat_oil_lt       = val;
     else if (strcmp(field, "feat_egt")          == 0) calCfg.feat_egt          = val;
-    else if (strcmp(field, "feat_oil_pressure") == 0) calCfg.feat_oil_pressure = val;
     else if (strcmp(field, "feat_cantx_kombi1") == 0) calCfg.feat_cantx_kombi1 = val;
     else if (strcmp(field, "feat_cantx_kombi2") == 0) calCfg.feat_cantx_kombi2 = val;
     else if (strcmp(field, "feat_ambient_temp") == 0) calCfg.feat_ambient_temp = val;
@@ -714,12 +717,101 @@ static void cmdTasks() {
     Serial.printf("\n  Free heap: %u bytes\n", esp_get_free_heap_size());
 }
 
+// ── ADC input channels ────────────────────────────────────────
+static const char* adcFuncName(uint8_t f) {
+    switch (f) {
+    case ADC_FUNC_OIL_PRESS:  return "OIL_PRESS";
+    case ADC_FUNC_BOOST:      return "BOOST";
+    case ADC_FUNC_FUEL_PRESS: return "FUEL_PRESS";
+    case ADC_FUNC_FUEL_LEVEL: return "FUEL_LEVEL";
+    default:                   return "NONE";
+    }
+}
+
+static bool isValidADC1Pin(uint8_t pin) {
+    return pin == 32 || pin == 33 || pin == 34 ||
+           pin == 35 || pin == 36 || pin == 39;
+}
+
+static void cmdAdc() {
+    CalConfig cfg = nvsSnapshot();
+    cliPrintln("");
+    cliPrintln("── ADC Input Channels ──────────────────────────────────────────");
+    cliPrintln("  ch  GPIO  Function     min       max      state");
+    for (int i = 0; i < ADC_CH_COUNT; i++) {
+        Serial.printf("  %d   %-4u  %-11s  %7.1f   %7.1f  [%s]\n",
+            i, cfg.adc_pin[i], adcFuncName(cfg.adc_func[i]),
+            cfg.adc_min[i], cfg.adc_max[i],
+            cfg.feat_adc[i] ? "on" : "off");
+    }
+    cliPrintln("");
+    cliPrintln("  Valid ADC1 GPIOs: 32 33 34 35 36 39");
+    cliPrintln("  Functions:  0=NONE  1=OIL_PRESS  2=BOOST  3=FUEL_PRESS  4=FUEL_LEVEL");
+    cliPrintln("  Usage: adc ch<0-3> on|off|pin <g>|func <f>|min <v>|max <v>");
+}
+
+static void cmdAdcSet(const char* ch, const char* sub, const char* val) {
+    if (!ch || ch[0] != 'c' || ch[1] != 'h' || !isdigit((unsigned char)ch[2])) {
+        cliPrintln("  ERROR: invalid channel — use ch0..ch3");
+        return;
+    }
+    int idx = atoi(ch + 2);
+    if (idx < 0 || idx >= ADC_CH_COUNT) {
+        Serial.printf("  ERROR: channel %d out of range (0-%d)\n", idx, ADC_CH_COUNT - 1);
+        return;
+    }
+    if (!sub) { cliPrintln("  ERROR: missing subcommand (on|off|pin|func|min|max)"); return; }
+
+    bool needVal = !(strcmp(sub, "on") == 0 || strcmp(sub, "off") == 0);
+    if (needVal && !val) { cliPrintln("  ERROR: missing value"); return; }
+
+    if (xSemaphoreTake(calMutex, pdMS_TO_TICKS(100)) != pdTRUE) {
+        cliPrintln("  ERROR: mutex timeout");
+        return;
+    }
+
+    bool ok = true;
+    if (strcmp(sub, "on") == 0) {
+        calCfg.feat_adc[idx] = true;
+    } else if (strcmp(sub, "off") == 0) {
+        calCfg.feat_adc[idx] = false;
+    } else if (strcmp(sub, "pin") == 0) {
+        int pin = atoi(val);
+        if (!isValidADC1Pin((uint8_t)pin)) {
+            xSemaphoreGive(calMutex);
+            Serial.printf("  ERROR: GPIO %d not valid ADC1 (use 32 33 34 35 36 39)\n", pin);
+            return;
+        }
+        calCfg.adc_pin[idx] = (uint8_t)pin;
+    } else if (strcmp(sub, "func") == 0) {
+        int fn = atoi(val);
+        if (fn < 0 || fn >= ADC_FUNC_COUNT) {
+            xSemaphoreGive(calMutex);
+            Serial.printf("  ERROR: func %d out of range (0-%d)\n", fn, ADC_FUNC_COUNT - 1);
+            return;
+        }
+        calCfg.adc_func[idx] = (uint8_t)fn;
+    } else if (strcmp(sub, "min") == 0) {
+        calCfg.adc_min[idx] = atof(val);
+    } else if (strcmp(sub, "max") == 0) {
+        calCfg.adc_max[idx] = atof(val);
+    } else {
+        ok = false;
+    }
+
+    xSemaphoreGive(calMutex);
+    if (!ok) { Serial.printf("  ERROR: unknown subcommand '%s'\n", sub); return; }
+    nvsSave();
+    Serial.printf("  ADC ch%d %s → saved\n", idx, sub);
+}
+
 // ── Command dispatcher ────────────────────────────────────────
 static void dispatch(char* line) {
     // Tokenise — first word is command, rest are args
     char* cmd  = strtok(line, " \t");
     char* arg1 = strtok(nullptr, " \t");
     char* arg2 = strtok(nullptr, " \t");
+    char* arg3 = strtok(nullptr, " \t");
 
     if (!cmd || cmd[0] == '\0') return;
 
@@ -747,6 +839,10 @@ static void dispatch(char* line) {
     else if (strcmp(cmd, "neo") == 0) {
         if (arg1 && arg2) cmdNeoSet(arg1, arg2);
         else              cmdNeo();
+    }
+    else if (strcmp(cmd, "adc") == 0) {
+        if (arg1) cmdAdcSet(arg1, arg2, arg3);
+        else      cmdAdc();
     }
     else if (strcmp(cmd, "sim") == 0) {
         if (!arg1) {

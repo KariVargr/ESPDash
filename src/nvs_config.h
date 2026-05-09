@@ -25,7 +25,7 @@ struct CalConfig {
     // Gauge output calibration
     uint8_t  coolant_min_c;       // default 40
     uint8_t  coolant_max_c;       // default 120
-    float    oil_psi_max;         // default 100.0
+    float    oil_psi_max;         // default 100.0 — gauge full-scale for L293D oil output
     uint8_t  tach_ppr;            // default 3
     int16_t  oil_lt_temp_min_c;   // default -40  — oil level/temp sensor min
     int16_t  oil_lt_temp_max_c;   // default 150  — oil level/temp sensor max
@@ -49,7 +49,6 @@ struct CalConfig {
     bool     feat_vss;             // VSS speed capture (PCNT GPIO 35)
     bool     feat_oil_lt;          // Oil Level/Temp sensor (GPIO 36)
     bool     feat_egt;             // MAX6675 EGT thermocouple (SPI)
-    bool     feat_oil_pressure;    // Oil pressure ADC (GPIO 34)
     bool     feat_cantx_kombi1;    // Kombi1 0x320 speed TX to ECU
     bool     feat_cantx_kombi2;    // Kombi2 0x420 temp TX to ECU
     bool     feat_ambient_temp;    // Use IAT as outside temp in Kombi2
@@ -112,6 +111,18 @@ struct CalConfig {
     uint8_t  neopixel_count;       // LEDs in strip (default 8)
     uint8_t  neopixel_brightness;  // 0-255 brightness (default 128)
     uint8_t  neo_px_func[NEO_MAX_PIXELS]; // per-pixel function — NEO_FUNC_* (see config.h)
+
+    // ADC input channels — 4 generic configurable inputs (ADC1 only)
+    // pin:  GPIO number (valid ADC1: 32,33,34,35,36,39)
+    // func: ADC_FUNC_* — what physical quantity this channel measures
+    // min:  engineering unit value at 0V ADC input (0 ADC counts)
+    // max:  engineering unit value at 3.3V ADC input (4095 ADC counts)
+    // feat: enable/disable per channel (takes effect immediately, no reboot)
+    uint8_t  adc_pin[ADC_CH_COUNT];    // GPIO pin per channel
+    uint8_t  adc_func[ADC_CH_COUNT];   // ADC_FUNC_* per channel
+    float    adc_min[ADC_CH_COUNT];    // engineering unit at 0V ADC
+    float    adc_max[ADC_CH_COUNT];    // engineering unit at 3.3V ADC
+    bool     feat_adc[ADC_CH_COUNT];   // enable per channel
 };
 
 static const CalConfig CAL_DEFAULTS = {
@@ -132,11 +143,10 @@ static const CalConfig CAL_DEFAULTS = {
     .oil_pressure_low_psi = 10.0f,
     .coolant_high_c       = 105,
     .coolant_danger_c     = 115,
-    // Feature flags — all enabled by default
+    // Feature flags
     .feat_vss            = true,
     .feat_oil_lt         = true,
     .feat_egt            = true,
-    .feat_oil_pressure   = false,
     .feat_cantx_kombi1   = false,
     .feat_cantx_kombi2   = false,
     .feat_ambient_temp   = false,
@@ -193,6 +203,16 @@ static const CalConfig CAL_DEFAULTS = {
     .neo_px_func         = { NEO_FUNC_MIL, NEO_FUNC_CRUISE, NEO_FUNC_GLOW,
                               NEO_FUNC_PREHEAT, NEO_FUNC_COOLANT, NEO_FUNC_OIL_LOW,
                               NEO_FUNC_NONE, NEO_FUNC_NONE },
+
+    // ADC input channel defaults — all disabled; assign and enable via CLI
+    // ch0: GPIO34 oil pressure (0-5V sensor via 10k/20k divider → 0-100 PSI)
+    // ch1: GPIO32 boost (0-5V sensor → 0-35 PSI)
+    // ch2/3: unassigned
+    .adc_pin  = { 34,  32,  39,  33 },
+    .adc_func = { ADC_FUNC_OIL_PRESS, ADC_FUNC_BOOST, ADC_FUNC_NONE, ADC_FUNC_NONE },
+    .adc_min  = { 0.0f, 0.0f, 0.0f, 0.0f },
+    .adc_max  = { 100.0f, 35.0f, 100.0f, 100.0f },
+    .feat_adc = { false, false, false, false },
 };
 
 extern CalConfig         calCfg;
